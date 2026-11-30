@@ -1,0 +1,7 @@
+# runtime
+paramiko>=3.4
+netmiko>=4.3
+openpyxl>=3.1
+
+# build only
+# pyinstaller>=6.22

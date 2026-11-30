@@ -1,0 +1,1734 @@
+"""IOS-XE Upgrade Orchestrator.
+
+A local web dashboard for orchestrator.py.  Everything runs on this machine:
+the HTTP server binds to 127.0.0.1, the TFTP server serves files from the
+local firmware directory, and credentials are held in memory only.
+
+    python dashboard.py                 # http://127.0.0.1:8080
+    python dashboard.py --port 9000
+    python dashboard.py --host 0.0.0.0  # expose on the LAN (see --yes)
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import difflib
+import hashlib
+import hmac
+import io
+import json
+import mimetypes
+import os
+import re
+import ssl
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlparse
+
+def _resource_root() -> Path:
+    """Static assets and bundled tools (temp extraction dir when frozen)."""
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+    return Path(__file__).resolve().parent
+
+
+APP_DIR = _resource_root()
+PARENT = APP_DIR.parent
+STATIC_DIR = APP_DIR / "static"
+
+if str(PARENT) not in sys.path:
+    sys.path.insert(0, str(PARENT))
+
+import orchestrator as orch  # noqa: E402
+
+# pscp.exe ships in this app's tools folder; make it visible to the orchestrator
+orch.EXTRA_TOOL_DIRS = [APP_DIR / "tools"]
+orch.PSCP_EXE = orch._resolve_tool("pscp.exe")
+
+try:
+    import scp_server  # noqa: E402
+except Exception:  # pragma: no cover
+    scp_server = None  # type: ignore
+
+try:
+    import ftp_server  # noqa: E402
+except Exception:  # pragma: no cover
+    ftp_server = None  # type: ignore
+
+
+def _default_base() -> Path:
+    env = os.environ.get("CISCO_UPGRADE_BASE")
+    if env:
+        return Path(env).expanduser()
+    if getattr(sys, "frozen", False):
+        # portable build: keep everything next to the executable
+        return Path(sys.executable).resolve().parent / "workspace"
+    candidate = PARENT / "Cisco_Upgrade"
+    if candidate.exists():
+        return candidate
+    return PARENT
+
+
+STATE_LOCK = threading.RLock()
+EVENTS: "deque[Dict[str, Any]]" = deque(maxlen=800)
+EVENT_SEQ = 0
+RUN = {
+    "id": "",
+    "active": False,
+    "started": 0.0,
+    "finished": 0.0,
+    "locations": [],
+    "mode": "",
+    "error": "",
+    "phase": "idle",
+    "ticket": "",
+}
+SETTINGS = {
+    "base": str(_default_base()),
+    "method": "scp",
+    "tftp_port": 69,
+    "verify_hash": True,
+    "require_ticket": False,
+    "change_ticket": "",
+    "webhook_url": "",
+    "webhook_redact": True,
+    "scp_port": 2022,
+    "scp_user": "collector",
+    "ftp_port": 21,
+    "ftp_user": "collector",
+    "transfer_slots": 5,
+    "install_workers": 10,
+    "large_slots": 3,
+    "staged_rollout": True,
+    "auth_token": "",
+}
+CREDS = {"user": "", "password": "", "enable": "",
+         "scp_password": "", "ftp_password": ""}
+
+SCP: Dict[str, Any] = {"instance": None}
+FTP: Dict[str, Any] = {"instance": None}
+SCAN_CACHE: Dict[str, Dict[str, Any]] = {}
+
+EOL_PREFIXES: Dict[str, str] = {
+    "WS-C2960X": "End of sale - final 15.2(7)E train",
+    "WS-C3650": "End of sale - final IOS-XE train",
+    "WS-C2960": "End of sale",
+    "SG350": "End of sale - replace with CBS350",
+    "N9K-C93108TC-EX": "End of support - no NX-OS 10.x",
+}
+
+
+class ApiError(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+# ---------------------------------------------------------------------------
+#  Events
+# ---------------------------------------------------------------------------
+def add_event(level: str, message: str) -> int:
+    global EVENT_SEQ
+    with STATE_LOCK:
+        EVENT_SEQ += 1
+        EVENTS.append({
+            "seq": EVENT_SEQ,
+            "ts": time.strftime("%H:%M:%S"),
+            "level": (level or "INFO").upper()[:5],
+            "message": str(message),
+        })
+        return EVENT_SEQ
+
+
+_original_log_console = orch.log_console
+
+
+def _log_console(level: str, msg: str) -> None:
+    add_event(level, msg)
+    _original_log_console(level, msg)
+
+
+orch.log_console = _log_console
+
+
+# ---------------------------------------------------------------------------
+#  Helpers
+# ---------------------------------------------------------------------------
+def base_path() -> Path:
+    with STATE_LOCK:
+        return Path(SETTINGS["base"])
+
+
+def apply_base() -> None:
+    orch.update_paths(base_path())
+    orch._ensure_dirs()
+
+
+def devices_from_payload(payload: Dict[str, Any]) -> List[Any]:
+    devices: List[Any] = []
+    for loc in payload.get("locations") or []:
+        devices.extend(orch.load_location_devices(loc))
+    for item in payload.get("hosts") or []:
+        parsed = orch.parse_inventory_line(item)
+        if parsed:
+            devices.append(orch.Device(hostname=parsed[0], ip=parsed[1], location="adhoc"))
+    return devices
+
+
+def credentials_from(payload: Dict[str, Any]) -> Tuple[str, str, str]:
+    user = str(payload.get("user") or CREDS["user"] or os.environ.get("CISCO_USER", ""))
+    pw = str(payload.get("password") or CREDS["password"] or os.environ.get("CISCO_PASS", ""))
+    enable = str(payload.get("enable") or CREDS["enable"] or pw)
+    return user, pw, enable
+
+
+def merged_models() -> List[Dict[str, Any]]:
+    custom = {row["prefix"]: row for row in orch.read_model_catalogue()}
+    rows: List[Dict[str, Any]] = []
+    for prefix, image, version in orch._BUILTIN_FIRMWARE_MAP:
+        family, marker = orch._BUILTIN_FAMILY_MAP.get(prefix, ("unknown", None))
+        rows.append({"prefix": prefix, "image": image, "version": version,
+                     "family": family, "marker": marker or "",
+                     "source": "built-in", "custom": False})
+    for prefix, row in custom.items():
+        family, marker = orch.MODEL_FAMILY_MAP.get(prefix, (row["family"], None))
+        if any(r["prefix"] == prefix for r in rows):
+            rows = [r for r in rows if r["prefix"] != prefix]
+        rows.append({"prefix": prefix, "image": row["image"], "version": row["version"],
+                     "family": family or row["family"], "marker": marker or "",
+                     "source": "custom", "custom": True})
+    rows.sort(key=lambda r: (-len(r["prefix"]), r["prefix"]))
+    firmware = firmware_files()
+    for row in rows:
+        row["image_present"] = row["image"] in firmware
+    return rows
+
+
+def firmware_files() -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    root = base_path() / "firmware"
+    try:
+        for path in sorted(root.glob("*")):
+            if path.is_file():
+                out[path.name] = path.stat().st_size
+    except Exception:
+        pass
+    return out
+
+
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def human_bytes(n: int) -> str:
+    n = int(n or 0)
+    if n >= 1073741824:
+        return "%.2f GB" % (n / 1073741824.0)
+    if n >= 1048576:
+        return "%.1f MB" % (n / 1048576.0)
+    if n >= 1024:
+        return "%.0f KB" % (n / 1024.0)
+    return "%d B" % n
+
+
+def firmware_rows() -> List[Dict[str, Any]]:
+    root = base_path() / "firmware"
+    rows: List[Dict[str, Any]] = []
+    if not root.exists():
+        return rows
+    for path in sorted(root.glob("*")):
+        if not path.is_file() or path.name.endswith(".part"):
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        rows.append({"name": path.name, "size": stat.st_size,
+                     "size_text": human_bytes(stat.st_size),
+                     "modified": time.strftime("%Y-%m-%d %H:%M",
+                                               time.localtime(stat.st_mtime))})
+    return rows
+
+
+def save_upload(name: str, stream: Any, length: int) -> Dict[str, Any]:
+    """Stream one firmware image from the browser into <base>/firmware."""
+    safe = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    if not safe.lower().endswith(".bin"):
+        raise ApiError(400, "the image must be a .bin file")
+    if length <= 0:
+        raise ApiError(400, "empty upload")
+    if length > MAX_UPLOAD_BYTES:
+        raise ApiError(413, "image larger than 2 GB")
+
+    apply_base()
+    root = base_path() / "firmware"
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / safe
+    part = root / (safe + ".part")
+    digest = hashlib.md5()
+    written = 0
+    try:
+        with open(part, "wb") as fh:
+            while written < length:
+                chunk = stream.read(min(1024 * 1024, length - written))
+                if not chunk:
+                    break
+                fh.write(chunk)
+                digest.update(chunk)
+                written += len(chunk)
+        if written != length:
+            raise ApiError(400, "upload truncated (%d of %d bytes)" % (written, length))
+        os.replace(part, target)
+    finally:
+        try:
+            if part.exists():
+                part.unlink()
+        except OSError:
+            pass
+    orch.refresh_firmware_sizes()
+    add_event("INFO", "firmware uploaded: %s (%s)" % (safe, human_bytes(written)))
+    return {"name": safe, "size": written, "size_text": human_bytes(written),
+            "md5": digest.hexdigest(), "files": firmware_rows()}
+
+
+def delete_firmware(name: str) -> Dict[str, Any]:
+    safe = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    path = base_path() / "firmware" / safe
+    if not safe or not path.is_file():
+        raise ApiError(404, "%s is not in the firmware directory" % (safe or "file"))
+    path.unlink()
+    orch.refresh_firmware_sizes()
+    add_event("WARN", "firmware removed: %s" % safe)
+    return {"deleted": safe, "files": firmware_rows()}
+
+
+def location_rows() -> List[Dict[str, Any]]:
+    root = base_path() / "locations"
+    rows: List[Dict[str, Any]] = []
+    if not root.exists():
+        return rows
+    for path in sorted(root.glob("*.txt")):
+        try:
+            count = sum(1 for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                        if orch.parse_inventory_line(line))
+        except Exception:
+            count = 0
+        rows.append({"name": path.stem, "file": path.name, "count": count})
+    return rows
+
+
+def run_summary() -> Dict[str, Any]:
+    with STATE_LOCK:
+        run = dict(RUN)
+    devices = orch.DEV_STATE
+    done = sum(1 for s in devices.values() if s.get("phase") == "DONE")
+    failed = sum(1 for s in devices.values() if s.get("phase") == "FAILED")
+    active = sum(1 for s in devices.values()
+                 if s.get("phase") not in ("DONE", "FAILED", "SKIPPED", "QUEUE"))
+    return {
+        "run": run,
+        "devices": len(devices),
+        "done": done,
+        "failed": failed,
+        "active": active,
+        "queued": sum(1 for s in devices.values() if s.get("phase") == "QUEUE"),
+        "records_done": sum(1 for r in orch.RUN_RECORDS.values() if r.get("status") == "DONE"),
+        "records_failed": sum(1 for r in orch.RUN_RECORDS.values() if r.get("status") == "FAILED"),
+        "agents": agent_counts(),
+    }
+
+
+def state_rows() -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    now = time.time()
+    with STATE_LOCK:
+        items = list(orch.DEV_STATE.items())
+    for host, st in items:
+        rows.append({
+            "hostname": host,
+            "phase": st.get("phase", "QUEUE"),
+            "detail": st.get("detail", "") or "",
+            "pct": st.get("pct"),
+            "elapsed": int(now - st.get("start", now)),
+            "log": list(st.get("log") or [])[-4:],
+        })
+    rows.sort(key=lambda r: r["hostname"])
+    return rows
+
+
+def record_rows() -> List[Dict[str, Any]]:
+    return sorted(orch.snapshot_records(), key=lambda r: r.get("hostname", ""))
+
+
+# ---------------------------------------------------------------------------
+#  Run control
+# ---------------------------------------------------------------------------
+def start_run(payload: Dict[str, Any]) -> Dict[str, Any]:
+    with STATE_LOCK:
+        if RUN["active"]:
+            raise ApiError(409, "a run is already in progress")
+    devices = devices_from_payload(payload)
+    if not devices:
+        raise ApiError(400, "no devices selected")
+
+    user, pw, enable = credentials_from(payload)
+    if not user or not pw:
+        raise ApiError(400, "SSH username and password are required")
+
+    ticket = str(payload.get("ticket") or SETTINGS.get("change_ticket") or "").strip()
+    if SETTINGS.get("require_ticket") and not ticket:
+        raise ApiError(400, "a change ticket is required before starting a run")
+    orch.RUN_TICKET = ticket
+
+    method = str(payload.get("method") or SETTINGS["method"] or "scp").lower()
+    if method not in ("scp", "tftp", "ftp"):
+        raise ApiError(400, "method must be scp, tftp or ftp")
+
+    apply_base()
+    orch.load_model_catalogue()
+    orch.refresh_firmware_sizes()
+    apply_run_settings(list(payload.get("locations") or []))
+    orch.SHUTDOWN_REQ.clear()
+    orch.RUN_ID = time.strftime("%Y%m%d_%H%M%S")
+    orch.DRY_RUN = bool(payload.get("dry_run"))
+    orch.CHECK_ONLY = False
+    orch.TRANSFER_METHOD = method
+    orch.VERIFY_TRANSFER_HASH = bool(payload.get("verify_hash", SETTINGS["verify_hash"]))
+
+    if method == "tftp":
+        server, error = orch.ensure_tftp_server()
+        if server is None:
+            raise ApiError(400, "TFTP server could not start: %s" % error)
+    elif method == "ftp":
+        orch.FTP_USER = str(payload.get("ftp_user") or SETTINGS.get("ftp_user") or "collector")
+        orch.FTP_PASSWORD = str(payload.get("ftp_password")
+                               or CREDS.get("ftp_password") or "")
+        orch.FTP_PORT = int(SETTINGS.get("ftp_port") or 21)
+        server, error = orch.ensure_ftp_server()
+        if server is None:
+            raise ApiError(400, "FTP server could not start: %s" % error)
+
+    with STATE_LOCK:
+        RUN.update({"id": orch.RUN_ID, "active": True, "started": time.time(),
+                    "finished": 0.0, "locations": list(payload.get("locations") or []),
+                    "mode": ("dry-run " if orch.DRY_RUN else "") + method.upper(),
+                    "error": "", "phase": "starting", "ticket": ticket})
+    add_event("INFO", "run %s started: %d device(s), %s%s"
+              % (orch.RUN_ID, len(devices),
+                 "dry-run" if orch.DRY_RUN else method.upper(),
+                 (" ticket " + ticket) if ticket else ""))
+    notify("run_started", {"status": "started", "devices": len(devices),
+                           "method": method, "dry_run": orch.DRY_RUN,
+                           "ticket": ticket,
+                           "locations": list(payload.get("locations") or [])})
+
+    ctx = orch.RunCtx(user=user, pw=pw, enable_pw=enable, location="")
+    thread = threading.Thread(target=_run_thread, args=(devices, ctx), daemon=True)
+    thread.start()
+    return {"started": True, "run_id": orch.RUN_ID, "devices": len(devices)}
+
+
+def _run_thread(devices: List[Any], ctx: Any) -> None:
+    try:
+        orch.prescan_models(devices, ctx)
+        by_location: Dict[str, List[Any]] = {}
+        for dev in devices:
+            by_location.setdefault(dev.location or "adhoc", []).append(dev)
+        for location, devs in by_location.items():
+            if orch.SHUTDOWN_REQ.is_set():
+                break
+            with STATE_LOCK:
+                RUN["phase"] = "upgrading %s" % location
+            orch.run_location(location, devs, ctx)
+        with STATE_LOCK:
+            RUN["phase"] = "complete"
+    except Exception as exc:
+        with STATE_LOCK:
+            RUN["error"] = "%s: %s" % (type(exc).__name__, exc)
+            RUN["phase"] = "failed"
+        add_event("ERROR", "run failed: %s" % RUN["error"])
+        traceback.print_exc()
+    finally:
+        with STATE_LOCK:
+            RUN["active"] = False
+            RUN["finished"] = time.time()
+        summary = run_summary()
+        add_event("INFO", "run %s finished: %d done, %d failed"
+                  % (RUN["id"], summary.get("records_done", 0),
+                     summary.get("records_failed", 0)))
+        notify("run_finished", {"status": RUN.get("error") or "complete",
+                                "done": summary.get("records_done", 0),
+                                "failed": summary.get("records_failed", 0),
+                                "devices": summary.get("devices", 0),
+                                "ticket": RUN.get("ticket", "")})
+
+
+def stop_run() -> Dict[str, Any]:
+    orch.SHUTDOWN_REQ.set()
+    add_event("WARN", "stop requested by operator")
+    with STATE_LOCK:
+        RUN["phase"] = "stopping"
+    return {"stopping": True}
+
+
+def scan_devices(payload: Dict[str, Any]) -> Dict[str, Any]:
+    devices = devices_from_payload(payload)
+    if not devices:
+        raise ApiError(400, "no devices to scan")
+    user, pw, enable = credentials_from(payload)
+    if not user or not pw:
+        raise ApiError(400, "SSH username and password are required for a scan")
+    apply_base()
+    orch.load_model_catalogue()
+    orch.refresh_firmware_sizes()
+    ctx = orch.RunCtx(user=user, pw=pw, enable_pw=enable, location="")
+    info = orch.prescan_models(devices, ctx)
+    rows = []
+    for dev in devices:
+        row = info.get(dev.hostname, {})
+        fw, target = orch.pick_firmware(row.get("model", ""))
+        entry = {
+            "hostname": dev.hostname, "ip": dev.ip,
+            "model": row.get("model", ""), "version": row.get("version", ""),
+            "target": target, "image": fw,
+            "on_target": orch.versions_match(row.get("version", ""), target),
+            "error": row.get("error", ""),
+        }
+        rows.append(entry)
+        if not entry["error"]:
+            SCAN_CACHE[dev.hostname] = entry
+    return {"devices": rows}
+
+
+def run_self_test() -> Dict[str, Any]:
+    buffer = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buffer):
+            code = orch.run_validation(verbose=True)
+    except Exception as exc:
+        return {"ok": False, "passed": 0, "total": 0, "output": str(exc)}
+    text = buffer.getvalue()
+    passed = text.count("✓")
+    total = passed + text.count("✗")
+    lines = text.strip().splitlines()
+    failures = [line for line in lines if "✗" in line]
+    summary = [line for line in lines if line.startswith(("Passed:", "failed:"))]
+    return {"ok": code == 0, "passed": passed, "total": total,
+            "output": (failures + summary)[:12]}
+
+
+# ---------------------------------------------------------------------------
+#  Config backups, diff and guarded restore
+# ---------------------------------------------------------------------------
+_BACKUP_RE = re.compile(r"^(.*)_(\d{8})_(\d{6})_(pre|post)\.cfg$")
+
+
+def backup_rows() -> List[Dict[str, Any]]:
+    """Every snapshot under backups\\<location>\\<ip>\\ (and legacy flat files)."""
+    root = base_path() / "backups"
+    rows: List[Dict[str, Any]] = []
+    if not root.exists():
+        return rows
+    for path in root.rglob("*.cfg"):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        rel = path.relative_to(root).as_posix()
+        parts = rel.split("/")
+        location = parts[0] if len(parts) == 3 else ""
+        ip = parts[1] if len(parts) == 3 else ""
+        match = _BACKUP_RE.match(path.name)
+        rows.append({
+            "path": rel,
+            "name": path.name,
+            "host": match.group(1) if match else path.stem,
+            "phase": match.group(4) if match else "",
+            "location": location,
+            "ip": ip,
+            "size_text": human_bytes(stat.st_size),
+            "modified": time.strftime("%Y-%m-%d %H:%M",
+                                      time.localtime(stat.st_mtime)),
+        })
+    rows.sort(key=lambda r: r["modified"], reverse=True)
+    return rows[:800]
+
+
+def backup_text(name: str) -> str:
+    root = (base_path() / "backups").resolve()
+    rel = str(name or "").replace("\\", "/").lstrip("/")
+    if not rel:
+        raise ApiError(404, "backup not found")
+    target = (root / rel).resolve()
+    if not str(target).startswith(str(root)) or not target.is_file():
+        raise ApiError(404, "backup not found")
+    return target.read_text(encoding="utf-8", errors="replace")
+
+
+def config_diff_lines(snapshot: str, current: str) -> List[str]:
+    a = [line.rstrip() for line in snapshot.splitlines()
+         if line.strip() and line.strip() != "end"]
+    b = [line.rstrip() for line in current.splitlines()
+         if line.strip() and line.strip() != "end"]
+    return list(difflib.unified_diff(a, b, fromfile="backup", tofile="running",
+                                     lineterm="", n=1))
+
+
+def _connect_for(host: str, ip: str, payload: Dict[str, Any]) -> Any:
+    user, pw, enable = credentials_from(payload)
+    if not user or not pw:
+        raise ApiError(400, "SSH username and password are required")
+    if not ip:
+        raise ApiError(400, "device IP is required")
+    return orch.do_connect(ip, host, user, pw, enable)
+
+
+def config_diff(payload: Dict[str, Any]) -> Dict[str, Any]:
+    host = str(payload.get("hostname") or "").strip()
+    ip = str(payload.get("ip") or "").strip()
+    name = str(payload.get("backup") or "").strip()
+    if not host or not name:
+        raise ApiError(400, "hostname and backup are required")
+    snapshot = backup_text(name)
+    conn = _connect_for(host, ip, payload)
+    try:
+        current = orch._sh(conn, "show running-config", 180, host)
+    finally:
+        orch._disconnect(conn)
+    lines = config_diff_lines(snapshot, current)
+    return {"hostname": host, "backup": name, "lines": lines,
+            "changed": sum(1 for line in lines
+                           if line[:1] in "+-" and not line.startswith(("+++", "---")))}
+
+
+def config_restore(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Additive restore of a saved snapshot.
+
+    Lines present in the backup but absent from the running config are applied;
+    nothing is removed and nothing is overwritten.  ``confirm`` must be true to
+    write anything, so the default call is a dry run.
+    """
+    host = str(payload.get("hostname") or "").strip()
+    ip = str(payload.get("ip") or "").strip()
+    name = str(payload.get("backup") or "").strip()
+    if not host or not name:
+        raise ApiError(400, "hostname and backup are required")
+    snapshot = backup_text(name)
+    conn = _connect_for(host, ip, payload)
+    try:
+        current = orch._sh(conn, "show running-config", 180, host)
+        current_set = {line.strip() for line in current.splitlines() if line.strip()}
+        missing = [line.strip() for line in snapshot.splitlines()
+                   if line.strip() and line.strip() != "end"
+                   and line.strip() not in current_set]
+        if not payload.get("confirm"):
+            return {"dry_run": True, "missing": missing[:500], "count": len(missing)}
+        if not missing:
+            return {"applied": 0, "message": "running config already contains the backup"}
+        orch._send_long(conn, "configure terminal", 60, host, answer_confirm=False)
+        for line in missing[:500]:
+            orch._send_long(conn, line, 45, host, answer_confirm=False)
+        orch._send_long(conn, "end", 60, host, answer_confirm=False)
+        orch._send_long(conn, "write memory", 180, host)
+    finally:
+        orch._disconnect(conn)
+    add_event("WARN", "config restore on %s: %d line(s) re-applied" % (host, len(missing)))
+    return {"applied": len(missing)}
+
+
+# ---------------------------------------------------------------------------
+#  Pre-flight, compliance, device log
+# ---------------------------------------------------------------------------
+def preflight_report(payload: Dict[str, Any]) -> Dict[str, Any]:
+    models: List[Dict[str, Any]] = []
+    for row in merged_models():
+        present = (base_path() / "firmware" / row["image"]).is_file()
+        problems = orch.image_compatibility_problems(row["prefix"], row["image"], row["version"])
+        if not present:
+            problems = problems + ["image not in the firmware folder"]
+        models.append({"prefix": row["prefix"], "target": row["version"],
+                       "image": row["image"], "present": present,
+                       "problems": problems})
+    devices: List[Dict[str, Any]] = []
+    for dev in devices_from_payload(payload):
+        entry = SCAN_CACHE.get(dev.hostname)
+        if not entry:
+            devices.append({"hostname": dev.hostname, "ip": dev.ip, "model": "",
+                            "problems": ["not scanned yet"]})
+            continue
+        model = entry.get("model", "")
+        fw, target = orch.pick_firmware(model)
+        problems = orch.image_compatibility_problems(model, fw, target) if fw else \
+            ["no image mapped for this model"]
+        devices.append({"hostname": dev.hostname, "ip": dev.ip, "model": model,
+                        "image": fw, "target": target, "problems": problems})
+    return {"models": models, "devices": devices}
+
+
+def compliance_rows() -> Dict[str, Any]:
+    models: Dict[str, Dict[str, Any]] = {}
+    for entry in SCAN_CACHE.values():
+        model = entry.get("model") or "unknown"
+        row = models.setdefault(model, {"model": model, "devices": 0, "on_target": 0,
+                                        "target": entry.get("target", "")})
+        row["devices"] += 1
+        if entry.get("on_target"):
+            row["on_target"] += 1
+    out: List[Dict[str, Any]] = []
+    for model, row in sorted(models.items()):
+        eol = next((text for prefix, text in EOL_PREFIXES.items()
+                    if model.upper().startswith(prefix)), "")
+        row["eol"] = eol
+        row["pct"] = round(100.0 * row["on_target"] / row["devices"], 0) if row["devices"] else 0
+        out.append(row)
+    catalogue = []
+    for item in merged_models():
+        eol = next((text for prefix, text in EOL_PREFIXES.items()
+                    if item["prefix"].upper().startswith(prefix)), "")
+        catalogue.append({"prefix": item["prefix"], "target": item["version"],
+                          "eol": eol, "family": item["family"]})
+    devices = [{"hostname": host, "ip": entry.get("ip", ""),
+                "model": entry.get("model", ""), "version": entry.get("version", ""),
+                "target": entry.get("target", ""),
+                "on_target": bool(entry.get("on_target"))}
+               for host, entry in sorted(SCAN_CACHE.items())]
+    return {"models": out, "catalogue": catalogue, "devices": devices,
+            "scanned": len(SCAN_CACHE)}
+
+
+def device_log(host: str, lines: int = 200) -> Dict[str, Any]:
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "", host or "")
+    if not safe:
+        raise ApiError(400, "bad hostname")
+    path = base_path() / "logs" / (safe + ".log")
+    if not path.is_file():
+        raise ApiError(404, "no log for %s" % safe)
+    data = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return {"hostname": safe, "lines": data[-max(10, min(2000, lines)):]}
+
+
+# ---------------------------------------------------------------------------
+#  Inventory import (xlsx)
+# ---------------------------------------------------------------------------
+def _tables_in(rows: List[Tuple[Any, ...]]) -> List[Tuple[Dict[str, int], List[Tuple[Any, ...]]]]:
+    """Find every header row and the body under it."""
+    tables = []
+    index = 0
+    while index < len(rows):
+        texts = [str(c).strip().lower() if c is not None else "" for c in rows[index]]
+        is_header = (any("hostname" in t or "host name" in t for t in texts)
+                     and any(t.startswith("ip") for t in texts))
+        if not is_header:
+            index += 1
+            continue
+        cols: Dict[str, int] = {}
+        for position, text in enumerate(texts):
+            if "location" in text:
+                cols["location"] = position
+            elif "hostname" in text or "host name" in text:
+                cols["hostname"] = position
+            elif text.startswith("ip") or "ip address" in text:
+                cols["ip"] = position
+        body_start = index + 1
+        cursor = body_start
+        while cursor < len(rows):
+            nxt = [str(c).strip().lower() if c is not None else "" for c in rows[cursor]]
+            if (any("hostname" in t or "host name" in t for t in nxt)
+                    and any(t.startswith("ip") for t in nxt)):
+                break
+            cursor += 1
+        tables.append((cols, rows[body_start:cursor]))
+        index = cursor
+    return tables
+
+
+def parse_inventory(path: Path) -> Tuple[Dict[str, List[Tuple[str, str]]], int]:
+    try:
+        import openpyxl  # type: ignore
+    except Exception:
+        raise ApiError(400, "openpyxl is required to read .xlsx files")
+    wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
+    found: Dict[str, List[Tuple[str, str]]] = {}
+    skipped = 0
+    try:
+        for ws in wb.worksheets:
+            rows = [tuple(row) for row in ws.iter_rows(values_only=True)]
+            for cols, body in _tables_in(rows):
+                for row in body:
+                    try:
+                        host = row[cols["hostname"]]
+                        ip = row[cols["ip"]]
+                    except Exception:
+                        skipped += 1
+                        continue
+                    host = str(host or "").strip()
+                    ip = str(ip or "").strip()
+                    if not host or not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+                        skipped += 1
+                        continue
+                    loc = row[cols["location"]] if "location" in cols else ws.title
+                    loc = str(loc or ws.title).strip() or ws.title
+                    found.setdefault(loc, []).append((host, ip))
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+    return found, skipped
+
+
+def read_inventory_upload(name: str, stream: Any, length: int) -> Dict[str, Any]:
+    safe = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    if not safe.lower().endswith((".xlsx", ".xlsm")):
+        raise ApiError(400, "upload an .xlsx workbook")
+    if length <= 0 or length > 50 * 1024 * 1024:
+        raise ApiError(400, "workbook missing or larger than 50 MB")
+    tmp_dir = base_path() / "state"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp = tmp_dir / ("import_" + str(int(time.time())) + ".xlsx")
+    written = 0
+    try:
+        with open(tmp, "wb") as fh:
+            while written < length:
+                chunk = stream.read(min(1024 * 1024, length - written))
+                if not chunk:
+                    break
+                fh.write(chunk)
+                written += len(chunk)
+        found, skipped = parse_inventory(tmp)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    locations = [{"name": loc, "devices": [{"hostname": h, "ip": i} for h, i in devs]}
+                 for loc, devs in sorted(found.items())]
+    return {"locations": locations, "skipped": skipped,
+            "total": sum(len(l["devices"]) for l in locations)}
+
+
+def apply_inventory(payload: Dict[str, Any]) -> Dict[str, Any]:
+    items = payload.get("locations") or []
+    if not items:
+        raise ApiError(400, "nothing to write")
+    root = base_path() / "locations"
+    root.mkdir(parents=True, exist_ok=True)
+    written = []
+    for item in items:
+        name = re.sub(r"[^A-Za-z0-9_.-]", "_", str(item.get("name") or "Imported"))[:60]
+        devices = item.get("devices") or []
+        if not name or not devices:
+            continue
+        path = root / (name + ".txt")
+        if path.exists():
+            path.replace(path.with_suffix(".txt.bak"))
+        with open(path, "w", encoding="utf-8") as fh:
+            for dev in devices:
+                fh.write("%s=%s\n" % (dev.get("hostname", ""), dev.get("ip", "")))
+        written.append(path.name)
+    add_event("INFO", "inventory imported: %s" % (", ".join(written) or "nothing"))
+    return {"written": written}
+
+
+# ---------------------------------------------------------------------------
+#  SCP collector
+# ---------------------------------------------------------------------------
+def scp_status() -> Dict[str, Any]:
+    instance = SCP.get("instance")
+    if instance is None:
+        return {"running": False, "host": "0.0.0.0", "port": SETTINGS["scp_port"],
+                "root": str(base_path() / "collected"), "user": SETTINGS["scp_user"],
+                "active": [], "completed": 0, "failed": 0, "bytes_received": 0,
+                "uptime": 0, "error": ""}
+    return instance.status()
+
+
+def scp_start(payload: Dict[str, Any]) -> Dict[str, Any]:
+    global SCP
+    if scp_server is None or getattr(scp_server, "ScpCollectServer", None) is None:
+        raise ApiError(400, "paramiko is required for the SCP collector")
+    if SCP.get("instance") is not None and SCP["instance"].running:
+        return SCP["instance"].status()
+    apply_base()
+    user = str(payload.get("user") or SETTINGS["scp_user"] or "collector")
+    password = str(payload.get("password") or CREDS.get("scp_password") or "")
+    if not password:
+        raise ApiError(400, "set a collector password first")
+    root = base_path() / "collected"
+    root.mkdir(parents=True, exist_ok=True)
+    instance = scp_server.ScpCollectServer(
+        str(root), user, password,
+        host=str(payload.get("host") or "0.0.0.0"),
+        port=int(payload.get("port") or SETTINGS["scp_port"] or 2022),
+        key_path=str(base_path() / "state" / "scp_host_key"))
+    try:
+        instance.start()
+    except Exception as exc:
+        raise ApiError(400, "SCP collector could not start: %s" % exc)
+    SCP["instance"] = instance
+    add_event("INFO", "SCP collector listening on %s:%d" % (instance.host, instance.port))
+    return instance.status()
+
+
+def scp_stop() -> Dict[str, Any]:
+    instance = SCP.get("instance")
+    if instance is not None:
+        try:
+            instance.stop()
+        except Exception:
+            pass
+    SCP["instance"] = None
+    add_event("INFO", "SCP collector stopped")
+    return scp_status()
+
+
+def ftp_status() -> Dict[str, Any]:
+    instance = FTP.get("instance")
+    if instance is None:
+        return {"running": False, "host": "0.0.0.0", "port": SETTINGS["ftp_port"],
+                "root": str(base_path() / "firmware"), "user": SETTINGS["ftp_user"],
+                "active": [], "completed": 0, "failed": 0, "bytes_sent": 0,
+                "uptime": 0, "error": ""}
+    return instance.status()
+
+
+def ftp_start(payload: Dict[str, Any]) -> Dict[str, Any]:
+    if ftp_server is None or getattr(ftp_server, "FtpServeServer", None) is None:
+        raise ApiError(400, "ftp_server.py is not available")
+    if FTP.get("instance") is not None and FTP["instance"].running:
+        return FTP["instance"].status()
+    apply_base()
+    user = str(payload.get("user") or SETTINGS["ftp_user"] or "collector")
+    password = str(payload.get("password") or CREDS.get("ftp_password") or "")
+    if not password:
+        raise ApiError(400, "set an FTP collector password first")
+    instance = ftp_server.FtpServeServer(
+        str(base_path() / "firmware"), user, password,
+        host=str(payload.get("host") or "0.0.0.0"),
+        port=int(payload.get("port") or SETTINGS["ftp_port"] or 21))
+    try:
+        instance.start()
+    except Exception as exc:
+        raise ApiError(400, "FTP server could not start: %s" % exc)
+    FTP["instance"] = instance
+    orch.FTP_USER = user
+    orch.FTP_PASSWORD = password
+    orch.FTP_PORT = instance.port
+    add_event("INFO", "FTP server listening on %s:%d" % (instance.host, instance.port))
+    return instance.status()
+
+
+def ftp_stop() -> Dict[str, Any]:
+    instance = FTP.get("instance")
+    if instance is not None:
+        try:
+            instance.stop()
+        except Exception:
+            pass
+    FTP["instance"] = None
+    add_event("INFO", "FTP server stopped")
+    return ftp_status()
+
+
+def agent_counts() -> Dict[str, Any]:
+    """How many transfer agents exist and how many are busy right now."""
+    active = sum(1 for state in orch.DEV_STATE.values()
+                 if state.get("phase") == "TRANSFER")
+    return {
+        "transfer_slots": int(SETTINGS.get("transfer_slots", orch.TRANSFER_SLOTS)),
+        "install_workers": int(SETTINGS.get("install_workers", orch.INSTALL_WORKERS)),
+        "large_slots": int(SETTINGS.get("large_slots", orch.LARGE_MODEL_PARALLEL)),
+        "active_transfers": active,
+        "tftp_active": len(orch.tftp_server_status().get("active") or []),
+        "ftp_active": len(orch.ftp_server_status().get("active") or []),
+        "scp_active": len(scp_status().get("active") or []),
+        "method": SETTINGS.get("method", "scp"),
+        "staged_rollout": bool(SETTINGS.get("staged_rollout", True)),
+    }
+
+
+# ---------------------------------------------------------------------------
+#  Rollout plan (access -> distribution -> core)
+# ---------------------------------------------------------------------------
+ROLLOUT_FILE = "rollout.json"
+
+
+def rollout_path() -> Path:
+    return base_path() / ROLLOUT_FILE
+
+
+def read_rollout() -> Dict[str, Dict[str, int]]:
+    path = rollout_path()
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    locations = data.get("locations") if isinstance(data, dict) else None
+    return locations if isinstance(locations, dict) else {}
+
+
+def save_rollout(locations: Dict[str, Dict[str, int]]) -> None:
+    path = rollout_path()
+    tmp = Path(str(path) + ".tmp")
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_text(json.dumps({"locations": locations}, indent=2), encoding="utf-8")
+    os.replace(str(tmp), str(path))
+
+
+def collect_map(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Read-only topology collection: links, PoE budget and MAC counts."""
+    devices = devices_from_payload(payload)
+    if not devices:
+        raise ApiError(400, "no devices selected")
+    user, pw, enable = credentials_from(payload)
+    if not user or not pw:
+        raise ApiError(400, "SSH username and password are required")
+    apply_base()
+
+    nodes: List[Dict[str, Any]] = []
+    edges: Dict[tuple, Dict[str, Any]] = {}
+    for dev in devices:
+        entry = {"id": dev.hostname, "ip": dev.ip, "model": dev.model_hint or "",
+                 "version": "", "tier": orch.device_tier_auto(dev),
+                 "managed": True, "poe": None, "macs": None,
+                 "neighbors": [], "error": ""}
+        conn = None
+        try:
+            conn = orch.do_connect(dev.ip, dev.hostname, user, pw, enable)
+            version_out = orch._sh(conn, "show version", 120, dev.hostname)
+            model = orch.parse_model(version_out) or dev.model_hint or ""
+            entry["model"] = model
+            entry["version"] = orch.parse_running_version(version_out)
+
+            class _Probe:
+                hostname = dev.hostname
+                model_hint = model
+            _Probe.model = model
+            entry["tier"] = orch.device_tier_auto(_Probe())
+
+            lldp = orch._sh(conn, "show lldp neighbors detail", 120, dev.hostname)
+            cdp = orch._sh(conn, "show cdp neighbors detail", 120, dev.hostname)
+            neighbours = orch.parse_lldp_detail(lldp) or orch.parse_cdp_detail(cdp)
+            entry["neighbors"] = neighbours
+            entry["poe"] = orch.parse_power_inline(
+                orch._sh(conn, "show power inline", 90, dev.hostname))
+            entry["macs"] = orch.parse_mac_count(
+                orch._sh(conn, "show mac address-table count", 60, dev.hostname))
+
+            for neighbour in neighbours:
+                key = (dev.hostname.upper(), neighbour["remote"].upper(),
+                       neighbour.get("local_port", ""), neighbour.get("remote_port", ""))
+                edges[key] = {
+                    "source": dev.hostname, "target": neighbour["remote"],
+                    "local_port": neighbour.get("local_port", ""),
+                    "remote_port": neighbour.get("remote_port", ""),
+                    "ip": neighbour.get("ip", ""),
+                }
+        except Exception as exc:
+            entry["error"] = "%s: %s" % (type(exc).__name__, exc)
+            add_event("WARN", "map: %s unreadable (%s)" % (dev.hostname, exc))
+        finally:
+            orch._disconnect(conn)
+        nodes.append(entry)
+
+    known = {node["id"].upper() for node in nodes}
+    edge_list = list(edges.values())
+    for edge in edge_list:
+        edge["target_managed"] = edge["target"].upper() in known
+    add_event("INFO", "map collected: %d node(s), %d link(s)"
+              % (len(nodes), len(edge_list)))
+    return {"nodes": nodes, "edges": edge_list,
+            "collected": time.strftime("%Y-%m-%d %H:%M:%S")}
+
+
+def rollout_rows(location: str) -> Dict[str, Any]:
+    devices = orch.load_location_devices(location)
+    stored = read_rollout().get(location, {})
+    rows = []
+    for dev in devices:
+        auto = orch.device_tier_auto(dev)
+        tier = max(0, min(2, int(stored.get(dev.hostname, auto))))
+        rows.append({
+            "hostname": dev.hostname, "ip": dev.ip,
+            "tier": tier, "tier_name": orch.TIER_NAMES[tier],
+            "auto_tier": auto, "auto_name": orch.TIER_NAMES[auto],
+            "overridden": (dev.hostname in stored and tier != auto),
+        })
+    rows.sort(key=lambda r: (r["tier"], r["hostname"]))
+    return {"location": location, "devices": rows,
+            "waves": {orch.TIER_NAMES[t]: sum(1 for r in rows if r["tier"] == t)
+                      for t in sorted(orch.TIER_NAMES)}}
+
+
+def save_rollout_plan(payload: Dict[str, Any]) -> Dict[str, Any]:
+    location = str(payload.get("location") or "").strip()
+    if not location:
+        raise ApiError(400, "location is required")
+    assignments = payload.get("assignments") or {}
+    clean: Dict[str, int] = {}
+    for host, tier in assignments.items():
+        try:
+            clean[str(host)] = max(0, min(2, int(tier)))
+        except Exception:
+            continue
+    data = read_rollout()
+    data[location] = clean
+    save_rollout(data)
+    add_event("INFO", "rollout plan saved for %s (%d device(s))" % (location, len(clean)))
+    return rollout_rows(location)
+
+
+def apply_run_settings(locations: List[str]) -> None:
+    """Push the operator's agent counts and rollout plan into the engine."""
+    orch.TRANSFER_SLOTS = max(1, int(SETTINGS.get("transfer_slots", 5)))
+    orch.INSTALL_WORKERS = max(1, int(SETTINGS.get("install_workers", 10)))
+    orch.LARGE_MODEL_PARALLEL = max(1, int(SETTINGS.get("large_slots", 3)))
+    orch.LARGE_SEM = threading.BoundedSemaphore(orch.LARGE_MODEL_PARALLEL)
+    orch.STAGED_ROLLOUT = bool(SETTINGS.get("staged_rollout", True))
+    plans = read_rollout()
+    overrides: Dict[str, int] = {}
+    for location in locations:
+        overrides.update(plans.get(location, {}))
+    orch.TIER_OVERRIDES = {host: int(tier) for host, tier in overrides.items()}
+
+
+def topology_suggestions(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Read LLDP/CDP from each switch and place tiers by hop distance from core."""
+    devices = devices_from_payload(payload)
+    if not devices:
+        raise ApiError(400, "no devices selected")
+    user, pw, enable = credentials_from(payload)
+    if not user or not pw:
+        raise ApiError(400, "SSH username and password are required")
+    apply_base()
+
+    edges: Dict[str, List[str]] = {}
+    for dev in devices:
+        conn = None
+        try:
+            conn = orch.do_connect(dev.ip, dev.hostname, user, pw, enable)
+            edges[dev.hostname] = orch.collect_neighbors(conn, dev.hostname)
+        except Exception as exc:
+            edges[dev.hostname] = []
+            add_event("WARN", "topology: %s unreadable (%s)" % (dev.hostname, exc))
+        finally:
+            orch._disconnect(conn)
+
+    known = {dev.hostname.upper(): dev.hostname for dev in devices}
+    graph: Dict[str, List[str]] = {host: [] for host in edges}
+    for host, neighbours in edges.items():
+        for name in neighbours:
+            other = known.get(name.upper())
+            if other and other != host:
+                graph[host].append(other)
+                graph[other].append(host)
+
+    cores = [d.hostname for d in devices if orch.device_tier_auto(d) == 2]
+    if not cores and graph:
+        cores = [max(graph, key=lambda host: len(graph[host]))]
+
+    distance = {host: 10 ** 6 for host in graph}
+    queue: List[str] = []
+    for core in cores:
+        if core in distance:
+            distance[core] = 0
+            queue.append(core)
+    while queue:
+        current = queue.pop(0)
+        for neighbour in graph.get(current, []):
+            if distance[neighbour] > distance[current] + 1:
+                distance[neighbour] = distance[current] + 1
+                queue.append(neighbour)
+
+    rows = []
+    for dev in devices:
+        hops = distance.get(dev.hostname, 10 ** 6)
+        tier = 2 if hops == 0 else 1 if hops == 1 else 0
+        rows.append({
+            "hostname": dev.hostname, "ip": dev.ip,
+            "hops": None if hops > 999 else hops,
+            "tier": tier, "tier_name": orch.TIER_NAMES[tier],
+            "neighbors": edges.get(dev.hostname, []),
+        })
+    rows.sort(key=lambda r: (r["tier"], r["hostname"]))
+    return {"devices": rows, "cores": cores}
+
+
+def collected_rows() -> List[Dict[str, Any]]:
+    root = base_path() / "collected"
+    rows = []
+    if root.exists():
+        for path in sorted(root.glob("*"), key=lambda p: p.stat().st_mtime, reverse=True):
+            if path.is_file() and not path.name.endswith(".part"):
+                stat = path.stat()
+                rows.append({"name": path.name, "size_text": human_bytes(stat.st_size),
+                             "modified": time.strftime("%Y-%m-%d %H:%M",
+                                                       time.localtime(stat.st_mtime))})
+    return rows[:200]
+
+
+# ---------------------------------------------------------------------------
+#  Outbound notification
+# ---------------------------------------------------------------------------
+def notify(event: str, payload: Dict[str, Any]) -> None:
+    url = SETTINGS.get("webhook_url")
+    if not url:
+        return
+    body = dict(payload)
+    body.update({"event": event, "run": RUN.get("id", ""),
+                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    if SETTINGS.get("webhook_redact", True):
+        body.pop("devices", None)
+        body.pop("hosts", None)
+    add_event("INFO", "webhook %s queued" % event)
+
+    def _send() -> None:
+        try:
+            request = urllib.request.Request(
+                url, data=json.dumps(body).encode("utf-8"), method="POST",
+                headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(request, timeout=6).read()
+        except Exception as exc:
+            add_event("WARN", "webhook failed: %s" % exc)
+
+    threading.Thread(target=_send, name="webhook", daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+#  Models
+# ---------------------------------------------------------------------------
+_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{1,31}$")
+_VERSION_RE = re.compile(r"^[0-9A-Za-z()._-]{2,40}$")
+
+
+def save_model(payload: Dict[str, Any]) -> Dict[str, Any]:
+    prefix = str(payload.get("prefix", "")).strip().upper()
+    image = str(payload.get("image", "")).strip()
+    version = str(payload.get("version", "")).strip()
+    family = str(payload.get("family", "")).strip().lower()
+
+    if not _PREFIX_RE.match(prefix):
+        raise ApiError(400, "prefix must be 2-32 characters: letters, digits, hyphen")
+    if not image or "/" in image or "\\" in image or not image.lower().endswith(".bin"):
+        raise ApiError(400, "image must be a .bin filename, not a path")
+    if not _VERSION_RE.match(version):
+        raise ApiError(400, "version must look like 15.2(7)E14 or 17.18.04")
+    if family not in ("classic", "lite", "full"):
+        family = "classic" if orch.is_classic_version(version) else "full"
+
+    rows = orch.read_model_catalogue()
+    rows = [r for r in rows if r["prefix"] != prefix]
+    rows.append({"prefix": prefix, "image": image, "version": version,
+                 "family": family, "marker": ""})
+    rows.sort(key=lambda r: r["prefix"])
+    apply_base()
+    orch.save_model_catalogue(rows)
+    orch.load_model_catalogue()
+    add_event("INFO", "model %s -> %s (%s) saved" % (prefix, version, image))
+    return {"saved": True, "models": merged_models()}
+
+
+def delete_model(prefix: str) -> Dict[str, Any]:
+    prefix = (prefix or "").strip().upper()
+    if any(p == prefix for p, _f, _v in orch._BUILTIN_FIRMWARE_MAP):
+        raise ApiError(400, "%s is a built-in model and cannot be deleted" % prefix)
+    rows = [r for r in orch.read_model_catalogue() if r["prefix"] != prefix]
+    apply_base()
+    orch.save_model_catalogue(rows)
+    orch.load_model_catalogue()
+    add_event("INFO", "model %s removed" % prefix)
+    return {"deleted": prefix, "models": merged_models()}
+
+
+# ---------------------------------------------------------------------------
+#  HTTP handler
+# ---------------------------------------------------------------------------
+class Handler(BaseHTTPRequestHandler):
+    server_version = "UpgradeConsole/1.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:  # quiet access log
+        return
+
+    # -- plumbing --------------------------------------------------------
+    def _harden(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+
+    def _send_json(self, code: int, payload: Any) -> None:
+        body = json.dumps(payload, default=str).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._harden()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_file(self, path: Path) -> None:
+        if not path.is_file():
+            self._send_json(404, {"error": "not found"})
+            return
+        data = path.read_bytes()
+        ctype = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+        if path.suffix in (".html", ".css", ".js"):
+            ctype += "; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        # the UI is edited in place; never let a browser run a stale app.js
+        self.send_header("Cache-Control", "no-store, must-revalidate")
+        self._harden()
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_one_request(self) -> None:
+        # The handler instance is reused for every request on a keep-alive
+        # connection, so the cached body must be cleared per request.
+        self._raw_body = None
+        super().handle_one_request()
+
+    def _consume(self) -> bytes:
+        """Read the request body exactly once per request.
+
+        With HTTP/1.1 keep-alive, a POST whose body is never read leaves the
+        bytes in the socket and the next request on that connection is parsed
+        as garbage (the browser then sees a 501).  Every POST consumes here,
+        even the endpoints that ignore their payload.
+        """
+        cached = getattr(self, "_raw_body", None)
+        if cached is not None:
+            return cached
+        length = int(self.headers.get("Content-Length") or 0)
+        self._raw_body = self.rfile.read(length) if length > 0 else b""
+        return self._raw_body
+
+    def _body(self) -> Dict[str, Any]:
+        raw = self._consume()
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            raise ApiError(400, "invalid JSON body")
+        if not isinstance(data, dict):
+            raise ApiError(400, "JSON body must be an object")
+        return data
+
+    def _guard(self, fn: Any) -> None:
+        try:
+            fn()
+        except ApiError as exc:
+            self._send_json(exc.code, {"error": exc.message})
+        except Exception as exc:
+            traceback.print_exc()
+            self._send_json(500, {"error": "%s: %s" % (type(exc).__name__, exc)})
+
+    # -- routes ----------------------------------------------------------
+    def _authorized(self) -> bool:
+        token = SETTINGS.get("auth_token") or ""
+        if not token:
+            return True
+        if not self.path.startswith("/api/"):
+            return True          # static assets carry no device data
+        supplied = self.headers.get("X-Auth-Token") or ""
+        if not supplied:
+            supplied = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
+        return hmac.compare_digest(str(supplied), token)
+
+    def _deny(self) -> bool:
+        if self._authorized():
+            return False
+        self._send_json(401, {"error": "auth token required"})
+        return True
+
+    def _same_origin(self) -> bool:
+        """Refuse state-changing calls a browser sends from another site.
+
+        Without this, any web page the operator visits could POST to the local
+        console (CSRF).  Non-browser tools send no Origin and are unaffected.
+        """
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        host = (self.headers.get("Host") or "").strip().lower()
+        try:
+            netloc = urlparse(origin).netloc.lower()
+        except Exception:
+            return False
+        return bool(netloc) and netloc == host
+
+    def _deny_cross_origin(self) -> bool:
+        if self._same_origin():
+            return False
+        self.close_connection = True   # body is unread; do not reuse the socket
+        self._send_json(403, {"error": "cross-origin request refused"})
+        return True
+
+    def do_GET(self) -> None:
+        if self._deny():
+            return
+        self._guard(self._get)
+
+    def do_POST(self) -> None:
+        if self._deny() or self._deny_cross_origin():
+            return
+        self._guard(self._post)
+
+    def do_DELETE(self) -> None:
+        if self._deny() or self._deny_cross_origin():
+            return
+        self._guard(self._delete)
+
+    def _get(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path in ("/", "/index.html"):
+            self._send_file(STATIC_DIR / "index.html")
+            return
+        if path.startswith("/static/"):
+            rel = unquote(path[len("/static/"):])
+            target = (STATIC_DIR / rel).resolve()
+            if STATIC_DIR.resolve() not in target.parents and target != STATIC_DIR.resolve():
+                self._send_json(403, {"error": "forbidden"})
+                return
+            self._send_file(target)
+            return
+        if path == "/api/health":
+            self._send_json(200, {
+                "ok": True,
+                "app": "IOS-XE Upgrade Orchestrator",
+                "orchestrator": orch.VERSION,
+                "python": sys.version.split()[0],
+                "base": str(base_path()),
+                "pscp": orch.PSCP_EXE.exists(),
+                "pscp_path": str(orch.PSCP_EXE),
+                "tftp_available": orch.TFTPServer is not None,
+                "iosxe_target": orch.TARGET_VERSION,
+                "classic_target": orch.CLASSIC_TARGET_VERSION,
+            })
+            return
+        if path == "/api/summary":
+            self._send_json(200, {**run_summary(), "tftp": orch.tftp_server_status()})
+            return
+        if path == "/api/state":
+            self._send_json(200, {"rows": state_rows(), "records": record_rows(),
+                                  "run": run_summary()["run"]})
+            return
+        if path == "/api/models":
+            self._send_json(200, {"models": merged_models(),
+                                  "firmware": firmware_files()})
+            return
+        if path == "/api/firmware":
+            self._send_json(200, {"files": firmware_rows(),
+                                  "dir": str(base_path() / "firmware")})
+            return
+        if path == "/api/backups":
+            self._send_json(200, {"files": backup_rows(),
+                                  "dir": str(base_path() / "backups")})
+            return
+        if path == "/api/backups/file":
+            name = (parse_qs(parsed.query).get("name") or [""])[0]
+            self._send_json(200, {"name": name, "text": backup_text(name)})
+            return
+        if path == "/api/compliance":
+            self._send_json(200, compliance_rows())
+            return
+        if path == "/api/rollout":
+            location = (parse_qs(parsed.query).get("location") or [""])[0]
+            apply_base()
+            self._send_json(200, rollout_rows(location))
+            return
+        if path == "/api/scp":
+            self._send_json(200, {"server": scp_status(), "files": collected_rows()})
+            return
+        if path == "/api/ftp":
+            self._send_json(200, ftp_status())
+            return
+        if path.startswith("/api/devices/") and path.endswith("/log"):
+            host = unquote(path[len("/api/devices/"):-len("/log")])
+            lines = int((parse_qs(parsed.query).get("lines") or ["200"])[0] or 200)
+            self._send_json(200, device_log(host, lines))
+            return
+        if path == "/api/locations":
+            self._send_json(200, {"locations": location_rows(),
+                                  "dir": str(base_path() / "locations")})
+            return
+        if path.startswith("/api/locations/"):
+            name = unquote(path[len("/api/locations/"):])
+            devices = orch.load_location_devices(name)
+            self._send_json(200, {
+                "name": name,
+                "devices": [{"hostname": d.hostname, "ip": d.ip} for d in devices],
+            })
+            return
+        if path == "/api/logs":
+            since = int(parse_qs(parsed.query).get("since", ["0"])[0] or 0)
+            with STATE_LOCK:
+                items = [e for e in EVENTS if e["seq"] > since]
+            self._send_json(200, {"events": items, "last": items[-1]["seq"] if items else since})
+            return
+        if path == "/api/tftp":
+            self._send_json(200, orch.tftp_server_status())
+            return
+        if path == "/api/settings":
+            with STATE_LOCK:
+                snapshot = dict(SETTINGS)
+                snapshot.pop("auth_token", None)
+                snapshot["auth_token_set"] = bool(SETTINGS.get("auth_token"))
+                snapshot["scp_password_set"] = bool(CREDS.get("scp_password"))
+                snapshot["ftp_password_set"] = bool(CREDS.get("ftp_password"))
+            self._send_json(200, snapshot)
+            return
+        self._send_json(404, {"error": "unknown endpoint"})
+
+    def _discard(self, length: int) -> None:
+        """Drain an unread body so keep-alive stays in sync."""
+        remaining = max(0, int(length))
+        while remaining > 0:
+            chunk = self.rfile.read(min(1024 * 256, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+    def _post(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/firmware/upload":
+            self._upload(parsed)
+            return
+        if parsed.path == "/api/inventory/inspect":
+            self._inventory_upload(parsed)
+            return
+        self._consume()  # keep the connection in sync even if the route ignores it
+        path = parsed.path
+        if path == "/api/config/diff":
+            self._send_json(200, config_diff(self._body()))
+            return
+        if path == "/api/config/restore":
+            self._send_json(200, config_restore(self._body()))
+            return
+        if path == "/api/preflight":
+            self._send_json(200, preflight_report(self._body()))
+            return
+        if path == "/api/rollout":
+            self._send_json(200, save_rollout_plan(self._body()))
+            return
+        if path == "/api/topology":
+            self._send_json(200, topology_suggestions(self._body()))
+            return
+        if path == "/api/map":
+            self._send_json(200, collect_map(self._body()))
+            return
+        if path == "/api/inventory/apply":
+            self._send_json(200, apply_inventory(self._body()))
+            return
+        if path == "/api/scp/start":
+            self._send_json(200, scp_start(self._body()))
+            return
+        if path == "/api/scp/stop":
+            self._send_json(200, scp_stop())
+            return
+        if path == "/api/ftp/start":
+            self._send_json(200, ftp_start(self._body()))
+            return
+        if path == "/api/ftp/stop":
+            self._send_json(200, ftp_stop())
+            return
+        if path == "/api/run":
+            self._send_json(200, start_run(self._body()))
+            return
+        if path == "/api/stop":
+            self._send_json(200, stop_run())
+            return
+        if path == "/api/scan":
+            self._send_json(200, scan_devices(self._body()))
+            return
+        if path == "/api/models":
+            self._send_json(200, save_model(self._body()))
+            return
+        if path == "/api/validate":
+            self._send_json(200, run_self_test())
+            return
+        if path == "/api/tftp/start":
+            body = self._body()
+            host = str(body.get("host") or "0.0.0.0")
+            port = int(body.get("port") or SETTINGS["tftp_port"] or 69)
+            apply_base()
+            orch.TFTP_SERVER_IP = ""
+            server, error = orch.ensure_tftp_server(host_ip=host, port=port)
+            if server is None:
+                raise ApiError(400, error)
+            add_event("INFO", "TFTP server started on %s:%d" % (host, server.port))
+            self._send_json(200, server.status())
+            return
+        if path == "/api/tftp/stop":
+            orch.stop_tftp_server()
+            add_event("INFO", "TFTP server stopped")
+            self._send_json(200, orch.tftp_server_status())
+            return
+        if path == "/api/settings":
+            body = self._body()
+            with STATE_LOCK:
+                if body.get("base"):
+                    candidate = Path(str(body["base"])).expanduser()
+                    SETTINGS["base"] = str(candidate)
+                if body.get("method") in ("scp", "tftp", "ftp"):
+                    SETTINGS["method"] = body["method"]
+                if body.get("tftp_port"):
+                    SETTINGS["tftp_port"] = int(body["tftp_port"])
+                SETTINGS["verify_hash"] = bool(body.get("verify_hash", SETTINGS["verify_hash"]))
+                if "require_ticket" in body:
+                    SETTINGS["require_ticket"] = bool(body["require_ticket"])
+                if "change_ticket" in body:
+                    SETTINGS["change_ticket"] = str(body.get("change_ticket") or "")
+                if "webhook_url" in body:
+                    SETTINGS["webhook_url"] = str(body.get("webhook_url") or "")
+                if "webhook_redact" in body:
+                    SETTINGS["webhook_redact"] = bool(body["webhook_redact"])
+                if body.get("scp_port"):
+                    SETTINGS["scp_port"] = int(body["scp_port"])
+                if body.get("scp_user"):
+                    SETTINGS["scp_user"] = str(body["scp_user"])
+                if body.get("scp_password"):
+                    CREDS["scp_password"] = str(body["scp_password"])
+                if body.get("ftp_port"):
+                    SETTINGS["ftp_port"] = int(body["ftp_port"])
+                if body.get("ftp_user"):
+                    SETTINGS["ftp_user"] = str(body["ftp_user"])
+                if body.get("ftp_password"):
+                    CREDS["ftp_password"] = str(body["ftp_password"])
+                for key in ("transfer_slots", "install_workers", "large_slots"):
+                    if body.get(key) is not None:
+                        try:
+                            SETTINGS[key] = max(1, min(50, int(body[key])))
+                        except Exception:
+                            pass
+                if "staged_rollout" in body:
+                    SETTINGS["staged_rollout"] = bool(body["staged_rollout"])
+                if "auth_token" in body:
+                    SETTINGS["auth_token"] = str(body.get("auth_token") or "")
+                if "user" in body:
+                    CREDS["user"] = str(body.get("user") or "")
+                if body.get("password"):
+                    CREDS["password"] = str(body["password"])
+                if "enable" in body:
+                    CREDS["enable"] = str(body.get("enable") or "")
+                snapshot = dict(SETTINGS)
+                snapshot.pop("auth_token", None)
+                snapshot["auth_token_set"] = bool(SETTINGS.get("auth_token"))
+                snapshot["scp_password_set"] = bool(CREDS.get("scp_password"))
+                snapshot["ftp_password_set"] = bool(CREDS.get("ftp_password"))
+            apply_base()
+            self._send_json(200, {"saved": True, "settings": snapshot,
+                                  "base_exists": base_path().exists()})
+            return
+        self._send_json(404, {"error": "unknown endpoint"})
+
+    def _upload(self, parsed: Any) -> None:
+        name = (parse_qs(parsed.query).get("name") or [""])[0]
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            result = save_upload(name, self.rfile, length)
+            self._send_json(200, {"ok": True, **result})
+        except ApiError as exc:
+            self._discard(length)
+            self._send_json(exc.code, {"error": exc.message})
+        except Exception as exc:
+            self._discard(length)
+            traceback.print_exc()
+            self._send_json(500, {"error": "%s: %s" % (type(exc).__name__, exc)})
+
+    def _inventory_upload(self, parsed: Any) -> None:
+        name = (parse_qs(parsed.query).get("name") or [""])[0]
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            result = read_inventory_upload(name, self.rfile, length)
+            self._send_json(200, {"ok": True, **result})
+        except ApiError as exc:
+            self._discard(length)
+            self._send_json(exc.code, {"error": exc.message})
+        except Exception as exc:
+            self._discard(length)
+            traceback.print_exc()
+            self._send_json(500, {"error": "%s: %s" % (type(exc).__name__, exc)})
+
+    def _delete(self) -> None:
+        self._consume()
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/models/"):
+            prefix = unquote(parsed.path[len("/api/models/"):])
+            self._send_json(200, delete_model(prefix))
+            return
+        if parsed.path.startswith("/api/firmware/"):
+            name = unquote(parsed.path[len("/api/firmware/"):])
+            self._send_json(200, delete_firmware(name))
+            return
+        self._send_json(404, {"error": "unknown endpoint"})
+
+
+def build_server(host: str, port: int) -> ThreadingHTTPServer:
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="IOS-XE Upgrade Orchestrator")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--base", default=None, help="override the working base directory")
+    parser.add_argument("--tls-cert", default=None, help="PEM certificate for HTTPS")
+    parser.add_argument("--tls-key", default=None, help="PEM private key for HTTPS")
+    parser.add_argument("--token", default=None, help="require this token on every API call")
+    args = parser.parse_args(argv)
+
+    if args.base:
+        with STATE_LOCK:
+            SETTINGS["base"] = str(Path(args.base).expanduser())
+    if args.token:
+        with STATE_LOCK:
+            SETTINGS["auth_token"] = args.token
+    apply_base()
+    orch.load_model_catalogue()
+
+    server = build_server(args.host, args.port)
+    scheme = "http"
+    if args.tls_cert and args.tls_key:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(args.tls_cert, args.tls_key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        scheme = "https"
+
+    url = "%s://%s:%d/" % (scheme, args.host, args.port)
+    print("  IOS-XE Upgrade Orchestrator")
+    print("  base dir : %s" % base_path())
+    print("  listening: %s" % url)
+    if args.host not in ("127.0.0.1", "localhost") and not SETTINGS.get("auth_token"):
+        print("  ! bound beyond loopback with no --token: anyone on the LAN can drive the fleet")
+    print("  press Ctrl+C to stop")
+    add_event("INFO", "console started on %s" % url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n  shutting down")
+    finally:
+        server.server_close()
+        orch.stop_tftp_server()
+        try:
+            scp_stop()
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

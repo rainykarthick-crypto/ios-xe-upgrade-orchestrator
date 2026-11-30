@@ -1,0 +1,34 @@
+# build output
+build/
+dist/
+*.spec
+*.exe
+
+# third-party binary, not redistributed
+tools/*.exe
+
+# runtime workspace - never commit client data
+workspace/
+locations/
+firmware/
+backups/
+collected/
+reports/
+logs/
+state/
+checkpoints/
+models.json
+rollout.json
+*.cfg
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# local settings
+.env
+config.local.json
+settings.local.json

@@ -1,0 +1,1559 @@
+/* Switch Upgrade Console - front end */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const TITLES = {
+  overview: ["Overview", "Fleet status at a glance"],
+  fleet: ["Fleet", "Inventory and read-only discovery"],
+  upgrade: ["Upgrade", "Start and monitor an upgrade run"],
+  transfers: ["Transfers", "TFTP, FTP and SCP servers, active copies"],
+  models: ["Models", "Model to firmware catalogue"],
+  configs: ["Configs", "Backups, comparison and guarded restore"],
+  compliance: ["Compliance", "Version and lifecycle posture"],
+  map: ["Map", "Topology from LLDP and CDP"],
+  logs: ["Logs", "Everything this console has done"],
+  settings: ["Settings", "Workspace, credentials and diagnostics"],
+};
+
+const state = {
+  route: "overview",
+  lastSeq: 0,
+  events: [],
+  method: "scp",
+  models: [],
+  locations: [],
+  selected: new Set(),   // chosen locations survive a checklist re-render
+  counters: { busy: 0, pull: 0, scp: 0 },
+  fleetTimer: null,
+};
+
+/* ------------------------------------------------------------------ */
+/*  plumbing                                                           */
+/* ------------------------------------------------------------------ */
+function authToken() {
+  try { return sessionStorage.getItem("upcode_token") || ""; } catch (e) { return ""; }
+}
+
+async function api(path, opts = {}) {
+  const init = {
+    method: opts.method || (opts.body ? "POST" : "GET"),
+    headers: { "Content-Type": "application/json" },
+  };
+  const token = authToken();
+  if (token) init.headers["X-Auth-Token"] = token;
+  if (opts.body !== undefined) init.body = JSON.stringify(opts.body);
+  const res = await fetch(path, init);
+  if (res.status === 401) {
+    let supplied = null;
+    try { supplied = window.prompt("API token required"); } catch (e) { supplied = null; }
+    if (supplied) {
+      try { sessionStorage.setItem("upcode_token", supplied); } catch (e) { /* ignore */ }
+      return api(path, opts);
+    }
+    throw new Error("auth token required");
+  }
+  let data = {};
+  try { data = await res.json(); } catch (e) { data = {}; }
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+function toast(message, kind = "ok") {
+  const box = $("#toasts");
+  const el = document.createElement("div");
+  el.className = "toast " + kind;
+  el.textContent = message;
+  box.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transform = "translateX(12px)";
+    el.style.transition = "all .25s";
+    setTimeout(() => el.remove(), 260);
+  }, kind === "bad" ? 6000 : 3200);
+}
+
+function esc(text) {
+  return String(text == null ? "" : text)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function bytes(n) {
+  n = Number(n) || 0;
+  if (n > 1073741824) return (n / 1073741824).toFixed(1) + " GB";
+  if (n > 1048576) return (n / 1048576).toFixed(1) + " MB";
+  if (n > 1024) return (n / 1024).toFixed(0) + " KB";
+  return n + " B";
+}
+
+function clockText(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return (m < 10 ? "0" + m : m) + ":" + (s < 10 ? "0" + s : s);
+}
+
+/* ------------------------------------------------------------------ */
+/*  router                                                             */
+/* ------------------------------------------------------------------ */
+function route() {
+  const name = (location.hash.replace(/^#\/?/, "") || "overview");
+  const page = TITLES[name] ? name : "overview";
+  state.route = page;
+  $$(".page").forEach(p => p.classList.toggle("active", p.dataset.page === page));
+  $$("#nav a").forEach(a => a.classList.toggle("active", a.dataset.route === page));
+  $("#page-title").textContent = TITLES[page][0];
+  $("#page-sub").textContent = TITLES[page][1];
+  loadRoute(page);
+}
+
+function loadRoute(page) {
+  // locations must be loaded before the fleet table reads the select value
+  if (page === "overview") { refreshSummary(); renderActivity(); }
+  if (page === "fleet") { loadLocations().then(loadFleet); }
+  if (page === "upgrade") {
+    if (!state.methodTouched) {
+      api("/api/settings").then(s => setMethod(s.method || "scp")).catch(() => {});
+    }
+    loadLocations().then(() => { refreshUpgrade(); loadRolloutPlan(); });
+  }
+  if (page === "transfers") {
+    loadAgents();
+    refreshTftp();
+    refreshScp();
+    refreshFtp();
+    refreshAgents();
+  }
+  if (page === "models") { loadModels(); }
+  if (page === "configs") { loadConfigs(); }
+  if (page === "compliance") { loadCompliance(); }
+  if (page === "map") { loadLocations(); }
+  if (page === "logs") { renderLogs(); }
+  if (page === "settings") { loadSettings(); }
+}
+
+/* ------------------------------------------------------------------ */
+/*  summary / overview                                                 */
+/* ------------------------------------------------------------------ */
+async function refreshSummary() {
+  try {
+    const d = await api("/api/summary");
+    $("#kpi-devices").textContent = d.devices || 0;
+    $("#kpi-done").textContent = d.done || 0;
+    $("#kpi-active").textContent = d.active || 0;
+    $("#kpi-failed").textContent = d.failed || 0;
+    $("#kpi-queued").textContent = d.queued || 0;
+
+    const run = d.run || {};
+    const pill = $("#run-pill");
+    pill.className = "pill";
+    if (run.active) { pill.classList.add("pill-run"); pill.textContent = "running"; }
+    else if (run.error) { pill.classList.add("pill-bad"); pill.textContent = "failed"; }
+    else if (run.finished) { pill.classList.add("pill-ok"); pill.textContent = "complete"; }
+    else { pill.classList.add("pill-idle"); pill.textContent = "idle"; }
+
+    if (state.route === "overview") {
+      $("#run-id").textContent = run.id ? "run " + run.id : "no run yet";
+      $("#run-mode").textContent = run.mode || "—";
+      $("#run-phase").textContent = run.phase || "—";
+      const elapsed = run.active ? (Date.now() / 1000 - run.started)
+                                 : (run.finished && run.started ? run.finished - run.started : 0);
+      $("#run-elapsed").textContent = elapsed ? clockText(elapsed) : "—";
+      const total = d.devices || 0;
+      const pct = total ? Math.round(((d.done + d.failed) / total) * 100) : 0;
+      $("#run-bar").style.width = pct + "%";
+
+      const t = d.tftp || {};
+      $("#ov-tftp-pill").className = "pill " + (t.running ? "pill-ok" : "pill-idle");
+      $("#ov-tftp-pill").textContent = t.running ? "listening" : "stopped";
+      $("#ov-tftp-addr").textContent = (t.host || "0.0.0.0") + ":" + (t.port || 69);
+      $("#ov-tftp-done").textContent = (t.completed || 0) + " file(s)";
+      $("#ov-tftp-active").textContent = (t.active || []).length;
+    }
+    state.runActive = !!run.active;
+    setConn(true);
+  } catch (err) {
+    setConn(false);
+  }
+}
+
+function setConn(ok) {
+  const dot = $("#conn-dot");
+  dot.className = "dot " + (ok ? "on" : "off");
+  $("#conn-text").textContent = ok ? "connected" : "offline";
+}
+
+async function refreshOverviewFirmware() {
+  try {
+    const d = await api("/api/models");
+    $("#ov-fw-count").textContent = Object.keys(d.firmware || {}).length + " image(s)";
+  } catch (e) { /* ignore */ }
+}
+
+function renderActivity() {
+  const list = $("#activity-list");
+  const rows = state.events.slice(-8).reverse();
+  if (!rows.length) { list.innerHTML = '<li class="empty">No activity yet.</li>'; return; }
+  list.innerHTML = rows.map(e =>
+    `<li><span class="t">${esc(e.ts)}</span><span class="log-lv lv-${esc(e.level)}">${esc(e.level)}</span><span>${esc(e.message)}</span></li>`
+  ).join("");
+}
+
+/* ------------------------------------------------------------------ */
+/*  logs                                                               */
+/* ------------------------------------------------------------------ */
+async function pullLogs() {
+  try {
+    const d = await api("/api/logs?since=" + state.lastSeq);
+    if (d.events && d.events.length) {
+      state.events = state.events.concat(d.events).slice(-600);
+      state.lastSeq = d.last;
+      if (state.route === "logs") renderLogs(true);
+      if (state.route === "overview") renderActivity();
+    }
+  } catch (e) { /* connection toast handled elsewhere */ }
+}
+
+function renderLogs(autoScroll) {
+  const filter = $("#log-filter").value;
+  const rows = state.events.filter(e => filter === "ALL" || e.level === filter);
+  const box = $("#log-list");
+  if (!rows.length) { box.innerHTML = '<div class="empty">No events yet.</div>'; return; }
+  box.innerHTML = rows.slice(-400).map(e =>
+    `<div class="log-row"><span class="log-ts">${esc(e.ts)}</span>` +
+    `<span class="log-lv lv-${esc(e.level)}">${esc(e.level)}</span>` +
+    `<span class="log-msg">${esc(e.message)}</span></div>`
+  ).join("");
+  if (autoScroll) box.scrollTop = box.scrollHeight;
+}
+
+/* ------------------------------------------------------------------ */
+/*  fleet                                                              */
+/* ------------------------------------------------------------------ */
+async function loadLocations() {
+  try {
+    const d = await api("/api/locations");
+    state.locations = d.locations || [];
+    $("#fleet-dir").textContent = d.dir || "";
+
+    const sel = $("#fleet-location");
+    const current = sel.value;
+    sel.innerHTML = state.locations.length
+      ? state.locations.map(l => `<option value="${esc(l.name)}">${esc(l.name)} (${l.count})</option>`).join("")
+      : '<option value="">no location files</option>';
+    if (current && state.locations.some(l => l.name === current)) sel.value = current;
+
+    const box = $("#upgrade-locations");
+    const names = new Set(state.locations.map(l => l.name));
+    state.selected = new Set(Array.from(state.selected).filter(n => names.has(n)));
+    box.innerHTML = state.locations.length
+      ? state.locations.map(l =>
+          `<label><input type="checkbox" value="${esc(l.name)}" ${state.selected.has(l.name) ? "checked" : ""}> ${esc(l.name)}</label>`
+        ).join("")
+      : '<span class="empty">No inventory files in the base directory.</span>';
+
+    const rsel = $("#rollout-location");
+    const rcurrent = rsel.value;
+    rsel.innerHTML = state.locations.length
+      ? state.locations.map(l => `<option value="${esc(l.name)}">${esc(l.name)} (${l.count})</option>`).join("")
+      : '<option value="">no location files</option>';
+    if (rcurrent && state.locations.some(l => l.name === rcurrent)) rsel.value = rcurrent;
+
+    const msel = $("#map-location");
+    const mcurrent = msel.value;
+    msel.innerHTML = state.locations.length
+      ? state.locations.map(l => `<option value="${esc(l.name)}">${esc(l.name)} (${l.count})</option>`).join("")
+      : '<option value="">no location files</option>';
+    if (mcurrent && state.locations.some(l => l.name === mcurrent)) msel.value = mcurrent;
+  } catch (err) {
+    toast("Locations: " + err.message, "bad");
+  }
+}
+
+async function loadFleet() {
+  const name = $("#fleet-location").value;
+  if (!name) return;
+  try {
+    const d = await api("/api/locations/" + encodeURIComponent(name));
+    renderFleet(d.devices, null);
+  } catch (err) {
+    toast("Fleet: " + err.message, "bad");
+  }
+}
+
+function renderFleet(devices, scanned) {
+  const body = $("#fleet-body");
+  if (!devices || !devices.length) {
+    body.innerHTML = '<tr class="empty"><td colspan="6">No devices in this location file.</td></tr>';
+    return;
+  }
+  body.innerHTML = devices.map(dev => {
+    const s = scanned ? (scanned[dev.hostname] || {}) : {};
+    let status = '<span class="tag">not scanned</span>';
+    if (s.error) status = `<span class="tag tag-bad">${esc(s.error)}</span>`;
+    else if (s.version) status = s.on_target
+      ? '<span class="tag tag-ok">on target</span>'
+      : '<span class="tag">upgrade needed</span>';
+    return `<tr>
+      <td>${esc(dev.hostname)}</td>
+      <td class="mono">${esc(dev.ip)}</td>
+      <td>${esc(s.model || "—")}</td>
+      <td class="mono">${esc(s.version || "—")}</td>
+      <td class="mono">${esc(s.target || "—")}</td>
+      <td>${status}</td>
+    </tr>`;
+  }).join("");
+}
+
+async function scanFleet() {
+  const name = $("#fleet-location").value;
+  if (!name) { toast("Select a location first", "warn"); return; }
+  const btn = $("#fleet-scan");
+  btn.disabled = true;
+  btn.textContent = "Scanning…";
+  try {
+    const d = await api("/api/scan", { body: { locations: [name] } });
+    const map = {};
+    (d.devices || []).forEach(row => { map[row.hostname] = row; });
+    const base = await api("/api/locations/" + encodeURIComponent(name));
+    renderFleet(base.devices, map);
+    toast("Scanned " + (d.devices || []).length + " device(s)", "ok");
+  } catch (err) {
+    toast("Scan failed: " + err.message, "bad");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Scan devices";
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  upgrade                                                            */
+/* ------------------------------------------------------------------ */
+function setMethod(method) {
+  const name = String(method || "scp").toLowerCase();
+  $$("#method-seg button").forEach(btn => btn.classList.toggle("active", btn.dataset.method === name));
+  state.method = name;
+  $("#method-hint").textContent = name === "tftp"
+    ? "The switch pulls the image from the built-in TFTP server."
+    : name === "ftp"
+      ? "The switch pulls the image from the built-in FTP server (passive mode)."
+      : "The console copies the image to the switch over SSH.";
+}
+
+function currentMethod() {
+  const active = $("#method-seg button.active");
+  return active ? active.dataset.method : (state.method || "scp");
+}
+
+function selectedLocations() {
+  // state is authoritative, but a freshly rendered checkbox must never be lost
+  const chosen = new Set(Array.from(state.selected));
+  $$("#upgrade-locations input:checked").forEach(input => chosen.add(input.value));
+  return Array.from(chosen);
+}
+
+async function refreshUpgrade() {
+  try {
+    const d = await api("/api/state");
+    renderDevices(d.rows || []);
+    const run = d.run || {};
+    const total = (d.rows || []).length;
+    $("#live-count").textContent = total + " device(s)";
+    const done = (d.rows || []).filter(r => r.phase === "DONE").length;
+    const failed = (d.rows || []).filter(r => r.phase === "FAILED").length;
+    $("#live-bar").style.width = total ? Math.round(((done + failed) / total) * 100) + "%" : "0%";
+    $("#run-note").textContent = run.active
+      ? "running " + (run.id || "")
+      : (run.finished ? "last run " + (run.id || "") + " finished" : "");
+    const target = await api("/api/health");
+    $("#upgrade-target").textContent =
+      "IOS-XE " + target.iosxe_target + " · classic IOS " + target.classic_target;
+  } catch (err) {
+    $("#run-note").textContent = err.message;
+  }
+}
+
+function renderDevices(rows) {
+  const grid = $("#device-grid");
+  if (!rows.length) {
+    grid.innerHTML = '<div class="empty">No devices in a run yet.</div>';
+    $("#device-console").textContent = "waiting for devices…";
+    return;
+  }
+  grid.innerHTML = rows.map(r => {
+    const phase = (r.phase || "QUEUE").toUpperCase();
+    const cls = phase === "DONE" ? "done" : phase === "FAILED" ? "failed"
+      : (phase === "QUEUE" ? "" : "running");
+    const pcls = phase === "DONE" ? "phase-done" : phase === "FAILED" ? "phase-failed" : "phase-active";
+    const pct = r.pct != null ? Math.max(0, Math.min(100, r.pct))
+      : (phase === "DONE" ? 100 : 0);
+    return `<div class="device-card ${cls}" data-host="${esc(r.hostname)}">
+      <div class="device-top"><span class="device-host">${esc(r.hostname)}</span>
+        <span class="phase ${pcls}">${esc(phase)}</span></div>
+      <div class="device-detail" title="${esc(r.detail)}">${esc(r.detail || "")}</div>
+      <div class="device-bar"><i style="width:${pct}%"></i></div>
+    </div>`;
+  }).join("");
+
+  const lines = [];
+  rows.forEach(r => {
+    (r.log || []).forEach(line => lines.push(r.hostname.padEnd(28) + " | " + line));
+  });
+  const box = $("#device-console");
+  box.textContent = lines.length ? lines.slice(-40).join("\n") : "waiting for output…";
+  box.scrollTop = box.scrollHeight;
+}
+
+async function startRun() {
+  const locations = selectedLocations();
+  const hosts = $("#upgrade-hosts").value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+  if (!locations.length && !hosts.length) {
+    toast("Select a location or add a host", "warn");
+    return;
+  }
+  const btn = $("#run-start");
+  btn.disabled = true;
+  try {
+    const d = await api("/api/run", { body: {
+      locations, hosts,
+      method: currentMethod(),
+      dry_run: $("#opt-dry").checked,
+      verify_hash: $("#opt-hash").checked,
+      ticket: $("#run-ticket").value.trim(),
+    }});
+    toast("Run " + d.run_id + " started (" + d.devices + " devices)", "ok");
+    refreshUpgrade();
+  } catch (err) {
+    toast("Cannot start: " + err.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function stopRun() {
+  try {
+    await api("/api/stop", { body: {} });
+    toast("Stop requested", "warn");
+  } catch (err) {
+    toast("Stop failed: " + err.message, "bad");
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  transfers (TFTP)                                                   */
+/* ------------------------------------------------------------------ */
+async function refreshTftp() {
+  try {
+    const t = await api("/api/tftp");
+    $("#tftp-pill").className = "pill " + (t.running ? "pill-ok" : "pill-idle");
+    $("#tftp-pill").textContent = t.running ? "listening" : "stopped";
+    $("#tftp-root").textContent = t.root || "—";
+    $("#tftp-completed").textContent = t.completed || 0;
+    $("#tftp-failed").textContent = t.failed || 0;
+    $("#tftp-bytes").textContent = bytes(t.bytes_sent);
+    $("#tftp-error").textContent = t.error || "";
+    $("#tip-port").textContent = t.port || 69;
+    // only mirror the port back while it is bound, otherwise the poll would
+    // overwrite whatever the operator is typing into the field
+    if (t.running && t.port) $("#tftp-port").value = t.port;
+
+    const body = $("#tftp-active");
+    const active = t.active || [];
+    if (!active.length) {
+      body.innerHTML = '<tr class="empty"><td colspan="4">No transfer in progress.</td></tr>';
+    } else {
+      body.innerHTML = active.map(a => {
+        const pct = a.total ? Math.round((a.bytes / a.total) * 100) : 0;
+        return `<tr><td class="mono">${esc(a.file)}</td><td class="mono">${esc(a.client)}</td>
+          <td>${pct}%</td><td>${esc(a.state)}</td></tr>`;
+      }).join("");
+    }
+  } catch (err) {
+    toast("TFTP: " + err.message, "bad");
+  }
+}
+
+async function tftpStart() {
+  try {
+    await api("/api/tftp/start", { body: {
+      host: $("#tftp-host").value.trim() || "0.0.0.0",
+      port: Number($("#tftp-port").value) || 69,
+    }});
+    toast("TFTP server started", "ok");
+    refreshTftp();
+  } catch (err) {
+    toast("TFTP start failed: " + err.message, "bad");
+  }
+}
+
+async function tftpStop() {
+  try {
+    await api("/api/tftp/stop", { body: {} });
+    toast("TFTP server stopped", "warn");
+    refreshTftp();
+  } catch (err) {
+    toast("TFTP stop failed: " + err.message, "bad");
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  models                                                             */
+/* ------------------------------------------------------------------ */
+async function loadModels() {
+  try {
+    const d = await api("/api/models");
+    state.models = d.models || [];
+    $("#models-fw-dir").textContent = "firmware: " + Object.keys(d.firmware || {}).length + " file(s)";
+    const body = $("#models-body");
+    $("#models-count").textContent = state.models.length + " model(s)";
+    body.innerHTML = state.models.map(m => `<tr>
+      <td><b>${esc(m.prefix)}</b></td>
+      <td><span class="tag">${esc(m.family)}</span></td>
+      <td class="mono">${esc(m.version)}</td>
+      <td class="mono">${esc(m.image)}</td>
+      <td>${m.image_present ? '<span class="tag tag-ok">yes</span>' : '<span class="tag tag-bad">missing</span>'}</td>
+      <td>${m.custom ? '<span class="tag tag-custom">custom</span>' : '<span class="tag">built-in</span>'}</td>
+      <td>${m.custom ? `<button class="btn btn-ghost" data-del="${esc(m.prefix)}">Delete</button>` : ""}</td>
+    </tr>`).join("");
+    loadFirmware();
+  } catch (err) {
+    toast("Models: " + err.message, "bad");
+  }
+}
+
+async function loadFirmware() {
+  try {
+    const d = await api("/api/firmware");
+    $("#fw-dir-label").textContent = d.dir || "";
+    const usedBy = {};
+    state.models.forEach(m => { (usedBy[m.image] = usedBy[m.image] || []).push(m.prefix); });
+    const body = $("#fw-body");
+    if (!d.files || !d.files.length) {
+      body.innerHTML = '<tr class="empty"><td colspan="5">No images uploaded yet.</td></tr>';
+      return;
+    }
+    body.innerHTML = d.files.map(f => `<tr>
+      <td class="mono">${esc(f.name)}</td>
+      <td>${esc(f.size_text)}</td>
+      <td>${esc(f.modified)}</td>
+      <td>${usedBy[f.name] ? esc(usedBy[f.name].join(", ")) : '<span class="muted">unused</span>'}</td>
+      <td><button class="btn btn-ghost" data-fwdel="${esc(f.name)}">Delete</button></td>
+    </tr>`).join("");
+  } catch (err) {
+    toast("Firmware: " + err.message, "bad");
+  }
+}
+
+function uploadFirmware() {
+  const file = $("#fw-file").files[0];
+  if (!file) { toast("Choose a .bin image first", "warn"); return; }
+  if (!/\.bin$/i.test(file.name)) { toast("Only .bin images are accepted", "bad"); return; }
+  const btn = $("#fw-upload");
+  const wrap = $("#fw-progress-wrap");
+  const bar = $("#fw-progress");
+  btn.disabled = true;
+  wrap.style.display = "block";
+  bar.style.width = "0%";
+  $("#fw-status").textContent = "uploading " + file.name + " (" + bytes(file.size) + ")";
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/firmware/upload?name=" + encodeURIComponent(file.name));
+  xhr.setRequestHeader("Content-Type", "application/octet-stream");
+  xhr.upload.onprogress = ev => {
+    if (ev.lengthComputable) bar.style.width = Math.round((ev.loaded / ev.total) * 100) + "%";
+  };
+  xhr.onload = () => {
+    let d = {};
+    try { d = JSON.parse(xhr.responseText); } catch (e) { d = {}; }
+    btn.disabled = false;
+    wrap.style.display = "none";
+    if (xhr.status === 200 && d.ok) {
+      $("#fw-status").textContent = "uploaded " + d.name + " (" + d.size_text + ") - md5 " + d.md5;
+      $("#fw-file").value = "";
+      toast("Image " + d.name + " uploaded", "ok");
+      loadModels();
+    } else {
+      $("#fw-status").textContent = "";
+      toast("Upload failed: " + (d.error || xhr.status), "bad");
+    }
+  };
+  xhr.onerror = () => {
+    btn.disabled = false;
+    wrap.style.display = "none";
+    toast("Upload failed", "bad");
+  };
+  xhr.send(file);
+}
+
+async function deleteFirmware(name) {
+  if (!confirm("Delete " + name + " from the firmware folder?")) return;
+  try {
+    await api("/api/firmware/" + encodeURIComponent(name), { method: "DELETE" });
+    toast(name + " deleted", "warn");
+    loadModels();
+  } catch (err) {
+    toast("Delete failed: " + err.message, "bad");
+  }
+}
+
+async function saveModel() {
+  try {
+    await api("/api/models", { body: {
+      prefix: $("#model-prefix").value.trim(),
+      version: $("#model-version").value.trim(),
+      image: $("#model-image").value.trim(),
+      family: $("#model-family").value === "auto" ? "" : $("#model-family").value,
+    }});
+    toast("Model saved", "ok");
+    $("#model-prefix").value = "";
+    $("#model-version").value = "";
+    $("#model-image").value = "";
+    loadModels();
+  } catch (err) {
+    toast("Save failed: " + err.message, "bad");
+  }
+}
+
+async function deleteModel(prefix) {
+  if (!confirm("Remove " + prefix + " from the catalogue?")) return;
+  try {
+    await api("/api/models/" + encodeURIComponent(prefix), { method: "DELETE" });
+    toast(prefix + " removed", "warn");
+    loadModels();
+  } catch (err) {
+    toast("Delete failed: " + err.message, "bad");
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  settings                                                           */
+/* ------------------------------------------------------------------ */
+async function loadSettings() {
+  try {
+    const [s, h] = await Promise.all([api("/api/settings"), api("/api/health")]);
+    $("#set-base").value = s.base || "";
+    $("#set-method").value = s.method || "scp";
+    $("#set-port").value = s.tftp_port || 69;
+    $("#set-hash").checked = !!s.verify_hash;
+
+    $("#cm-require").checked = !!s.require_ticket;
+    $("#cm-ticket").value = s.change_ticket || "";
+    $("#cm-webhook").value = s.webhook_url || "";
+    $("#cm-redact").checked = s.webhook_redact !== false;
+    $("#sec-token").value = "";
+    $("#sec-token").placeholder = s.auth_token_set
+      ? "token is set - leave blank to keep"
+      : "leave blank for localhost only";
+    $("#scp-port").value = s.scp_port || 2022;
+    $("#scp-user").value = s.scp_user || "collector";
+    $("#set-ftp-port").value = s.ftp_port || 21;
+    $("#set-ftp-user").value = s.ftp_user || "collector";
+    $("#set-ftp-pass").value = "";
+    $("#set-ftp-pass").placeholder = s.ftp_password_set
+      ? "password is set - leave blank to keep"
+      : "required before FTP can start";
+    $("#set-slots").value = s.transfer_slots || 5;
+    $("#set-workers").value = s.install_workers || 10;
+    $("#set-large").value = s.large_slots || 3;
+    $("#set-staged").checked = s.staged_rollout !== false;
+
+    $("#set-fw").textContent = (s.base || "") + "\\firmware";
+    $("#set-loc").textContent = (s.base || "") + "\\locations";
+
+    $("#diag-app").textContent = h.app + " (orchestrator " + h.orchestrator + ")";
+    $("#diag-orch").textContent = "IOS-XE " + h.iosxe_target + " · classic " + h.classic_target;
+    $("#diag-py").textContent = h.python;
+    $("#diag-pscp").textContent = h.pscp ? "found" : "missing (SCP push unavailable)";
+  } catch (err) {
+    toast("Settings: " + err.message, "bad");
+  }
+}
+
+async function saveSettings() {
+  const body = {
+    base: $("#set-base").value.trim(),
+    method: $("#set-method").value,
+    tftp_port: Number($("#set-port").value) || 69,
+    ftp_port: Number($("#set-ftp-port").value) || 21,
+    ftp_user: $("#set-ftp-user").value.trim() || "collector",
+    verify_hash: $("#set-hash").checked,
+    transfer_slots: Number($("#set-slots").value) || 5,
+    install_workers: Number($("#set-workers").value) || 10,
+    large_slots: Number($("#set-large").value) || 3,
+    staged_rollout: $("#set-staged").checked,
+  };
+  const ftpPass = $("#set-ftp-pass").value;
+  if (ftpPass) body.ftp_password = ftpPass;
+  try {
+    await api("/api/settings", { body });
+    toast("Settings saved", "ok");
+    loadSettings();
+    loadLocations();
+  } catch (err) {
+    toast("Save failed: " + err.message, "bad");
+  }
+}
+
+async function saveCredentials() {
+  try {
+    const body = { user: $("#cred-user").value.trim() };
+    const pass = $("#cred-pass").value;
+    const enable = $("#cred-enable").value;
+    if (pass) body.password = pass;
+    if (enable) body.enable = enable;
+    await api("/api/settings", { body });
+    toast("Credentials held in memory", "ok");
+    $("#cred-pass").value = "";
+    $("#cred-enable").value = "";
+  } catch (err) {
+    toast("Save failed: " + err.message, "bad");
+  }
+}
+
+async function saveChangeSettings() {
+  try {
+    await api("/api/settings", { body: {
+      require_ticket: $("#cm-require").checked,
+      change_ticket: $("#cm-ticket").value.trim(),
+      webhook_url: $("#cm-webhook").value.trim(),
+      webhook_redact: $("#cm-redact").checked,
+    }});
+    toast("Change settings saved", "ok");
+    loadSettings();
+  } catch (err) { toast("Save failed: " + err.message, "bad"); }
+}
+
+async function saveToken() {
+  const value = $("#sec-token").value.trim();
+  if (!value && !confirm("Clear the API token? The console will accept unauthenticated API calls.")) {
+    return;
+  }
+  try {
+    await api("/api/settings", { body: { auth_token: value } });
+    try {
+      if (value) sessionStorage.setItem("upcode_token", value);
+      else sessionStorage.removeItem("upcode_token");
+    } catch (e) { /* ignore */ }
+    toast(value ? "API token set" : "API token cleared", value ? "ok" : "warn");
+    $("#sec-token").value = "";
+    loadSettings();
+  } catch (err) { toast("Save failed: " + err.message, "bad"); }
+}
+
+async function runSelfTest() {
+  const btn = $("#diag-test");
+  btn.disabled = true;
+  $("#diag-result").textContent = "running…";
+  try {
+    const d = await api("/api/validate", { body: {} });
+    $("#diag-result").textContent = d.passed + "/" + d.total + " passed";
+    $("#diag-output").textContent = (d.output || []).join("\n");
+    toast("Self-tests: " + d.passed + "/" + d.total, d.ok ? "ok" : "bad");
+  } catch (err) {
+    $("#diag-result").textContent = "failed";
+    toast("Self-test failed: " + err.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  modal, configs, compliance, SCP, preflight, import, console        */
+/* ------------------------------------------------------------------ */
+function openModal(title, body, foot) {
+  $("#modal-title").textContent = title;
+  $("#modal-body").innerHTML = body;
+  $("#modal-foot").innerHTML = foot || "";
+  $("#modal-mask").classList.add("open");
+}
+
+function closeModal() {
+  $("#modal-mask").classList.remove("open");
+}
+
+function ipFor(host) {
+  const hit = (state.devices || []).find(d => d.hostname === host);
+  if (hit && hit.ip) return hit.ip;
+  let supplied = null;
+  try { supplied = window.prompt("IP address for " + host); } catch (e) { supplied = null; }
+  return supplied ? supplied.trim() : "";
+}
+
+function renderDiff(lines) {
+  if (!lines || !lines.length) return '<div class="pf-ok">No differences.</div>';
+  const html = lines.map(line => {
+    const cls = line.startsWith("+++") || line.startsWith("---") ? ""
+      : line.startsWith("@@") ? "hunk"
+      : line.startsWith("+") ? "add"
+      : line.startsWith("-") ? "del" : "";
+    return cls ? `<span class="${cls}">${esc(line)}</span>` : esc(line);
+  }).join("\n");
+  return `<pre class="diff">${html}</pre>`;
+}
+
+async function loadConfigs() {
+  try {
+    await loadCompliance(true);
+    const d = await api("/api/backups");
+    $("#cfg-dir").textContent = d.dir || "";
+    const body = $("#cfg-body");
+    if (!d.files || !d.files.length) {
+      body.innerHTML = '<tr class="empty"><td colspan="8">No backups yet.</td></tr>';
+      return;
+    }
+    body.innerHTML = d.files.map(f => `<tr>
+      <td>${esc(f.location || "-")}</td>
+      <td class="mono">${esc(f.ip || "-")}</td>
+      <td>${esc(f.host)}</td>
+      <td class="mono">${esc(f.name)}</td>
+      <td><span class="tag">${esc(f.phase || "-")}</span></td>
+      <td>${esc(f.size_text)}</td>
+      <td>${esc(f.modified)}</td>
+      <td class="actions">
+        <button class="btn btn-ghost btn-xs" data-act="view" data-name="${esc(f.path)}">View</button>
+        <button class="btn btn-ghost btn-xs" data-act="diff" data-name="${esc(f.path)}" data-host="${esc(f.host)}" data-ip="${esc(f.ip)}">Diff</button>
+        <button class="btn btn-ghost btn-xs" data-act="restore" data-name="${esc(f.path)}" data-host="${esc(f.host)}" data-ip="${esc(f.ip)}">Restore</button>
+      </td></tr>`).join("");
+  } catch (err) {
+    toast("Configs: " + err.message, "bad");
+  }
+}
+
+async function cfgView(name) {
+  try {
+    const d = await api("/api/backups/file?name=" + encodeURIComponent(name));
+    openModal(name, `<pre class="diff">${esc(d.text)}</pre>`);
+  } catch (err) { toast("Open failed: " + err.message, "bad"); }
+}
+
+async function cfgDiff(name, host, ipHint) {
+  const ip = ipHint || ipFor(host);
+  if (!ip) return;
+  openModal("Diff - " + host, '<div class="hint">contacting the device...</div>');
+  try {
+    const d = await api("/api/config/diff", { body: { hostname: host, ip, backup: name } });
+    $("#modal-body").innerHTML =
+      `<div class="hint">${d.changed} changed line(s) - backup vs running</div>` + renderDiff(d.lines);
+  } catch (err) {
+    $("#modal-body").innerHTML = `<div class="pf-bad">${esc(err.message)}</div>`;
+  }
+}
+
+async function cfgRestore(name, host, ipHint) {
+  const ip = ipHint || ipFor(host);
+  if (!ip) return;
+  openModal("Restore - " + host, '<div class="hint">comparing...</div>');
+  try {
+    const d = await api("/api/config/restore", { body: { hostname: host, ip, backup: name } });
+    if (!d.count) {
+      $("#modal-body").innerHTML = '<div class="pf-ok">Nothing missing - the running config already contains the backup.</div>';
+      return;
+    }
+    $("#modal-body").innerHTML =
+      `<div class="pf-warn">${d.count} backup line(s) are missing from the running config. Nothing is removed, only added.</div>` +
+      `<pre class="diff">${esc((d.missing || []).join("\n"))}</pre>`;
+    $("#modal-foot").innerHTML = `<button class="btn btn-danger" id="restore-go">Apply ${d.count} line(s)</button>`;
+    $("#restore-go").addEventListener("click", async () => {
+      if (!confirm("Apply " + d.count + " configuration line(s) to " + host + "?")) return;
+      try {
+        const r = await api("/api/config/restore",
+          { body: { hostname: host, ip, backup: name, confirm: true } });
+        toast("Restored " + (r.applied || 0) + " line(s) on " + host, "ok");
+        closeModal();
+      } catch (err) { toast("Restore failed: " + err.message, "bad"); }
+    });
+  } catch (err) {
+    $("#modal-body").innerHTML = `<div class="pf-bad">${esc(err.message)}</div>`;
+  }
+}
+
+async function loadCompliance(silent) {
+  try {
+    const d = await api("/api/compliance");
+    state.devices = d.devices || [];
+    const models = d.models || [];
+    const scanned = d.scanned || 0;
+    const ok = models.reduce((n, m) => n + (m.on_target || 0), 0);
+    $("#cmp-scanned").textContent = scanned;
+    $("#cmp-ok").textContent = ok;
+    $("#cmp-todo").textContent = Math.max(0, scanned - ok);
+    $("#cmp-eol").textContent = (d.catalogue || []).filter(c => c.eol).length;
+    $("#cmp-note").textContent = scanned ? "" : "scan a location first";
+    $("#cmp-body").innerHTML = models.length ? models.map(m => `<tr>
+      <td>${esc(m.model)}</td><td>${m.devices}</td><td>${m.on_target}</td><td>${m.pct}%</td>
+      <td class="mono">${esc(m.target || "-")}</td>
+      <td>${m.eol ? `<span class="tag tag-bad">${esc(m.eol)}</span>` : '<span class="tag tag-ok">supported</span>'}</td>
+    </tr>`).join("") : '<tr class="empty"><td colspan="6">Scan a location to populate compliance.</td></tr>';
+    $("#cmp-cat").innerHTML = (d.catalogue || []).map(c => `<tr>
+      <td><b>${esc(c.prefix)}</b></td><td><span class="tag">${esc(c.family)}</span></td>
+      <td class="mono">${esc(c.target)}</td>
+      <td>${c.eol ? `<span class="tag tag-bad">${esc(c.eol)}</span>` : '<span class="tag tag-ok">supported</span>'}</td>
+    </tr>`).join("");
+  } catch (err) {
+    if (!silent) toast("Compliance: " + err.message, "bad");
+  }
+}
+
+async function refreshScp() {
+  try {
+    const d = await api("/api/scp");
+    const s = d.server || {};
+    $("#scp-pill").className = "pill " + (s.running ? "pill-ok" : "pill-idle");
+    $("#scp-pill").textContent = s.running ? "listening" : "stopped";
+    $("#scp-completed").textContent = s.completed || 0;
+    $("#scp-bytes").textContent = bytes(s.bytes_received);
+    $("#scp-error").textContent = s.error || "";
+    state.counters.scp = s.completed || 0;
+    renderAgentHint();
+    if (s.running && s.port) $("#scp-port").value = s.port;
+    const files = d.files || [];
+    $("#scp-files").innerHTML = files.length ? files.map(f => `<tr>
+      <td class="mono">${esc(f.name)}</td><td>${esc(f.size_text)}</td><td>${esc(f.modified)}</td>
+    </tr>`).join("") : '<tr class="empty"><td colspan="3">Nothing received yet.</td></tr>';
+  } catch (err) { /* transfers page is fine without it */ }
+}
+
+async function scpStart() {
+  const password = $("#scp-pass").value;
+  try {
+    await api("/api/scp/start", { body: {
+      host: $("#scp-host").value.trim() || "0.0.0.0",
+      port: Number($("#scp-port").value) || 2022,
+      user: $("#scp-user").value.trim() || "collector",
+      password,
+    }});
+    toast("SCP collector started", "ok");
+    $("#scp-pass").value = "";
+    refreshScp();
+  } catch (err) { toast("Collector: " + err.message, "bad"); }
+}
+
+async function scpStop() {
+  try {
+    await api("/api/scp/stop", { body: {} });
+    toast("SCP collector stopped", "warn");
+    refreshScp();
+  } catch (err) { toast("Collector: " + err.message, "bad"); }
+}
+
+async function refreshFtp() {
+  try {
+    const d = await api("/api/ftp");
+    $("#ftp-pill").className = "pill " + (d.running ? "pill-ok" : "pill-idle");
+    $("#ftp-pill").textContent = d.running ? "listening" : "stopped";
+    $("#ftp-completed").textContent = d.completed || 0;
+    $("#ftp-bytes").textContent = bytes(d.bytes_sent);
+    $("#ftp-error").textContent = d.error || "";
+    if (d.running && d.port) $("#ftp-port").value = d.port;
+    if (d.running && d.user) $("#ftp-user").value = d.user;
+  } catch (err) { /* transfers page is fine without it */ }
+}
+
+async function ftpStart() {
+  try {
+    await api("/api/ftp/start", { body: {
+      host: $("#ftp-host").value.trim() || "0.0.0.0",
+      port: Number($("#ftp-port").value) || 21,
+      user: $("#ftp-user").value.trim() || "collector",
+      password: $("#ftp-pass").value,
+    }});
+    toast("FTP server started", "ok");
+    $("#ftp-pass").value = "";
+    refreshFtp();
+  } catch (err) { toast("FTP: " + err.message, "bad"); }
+}
+
+async function ftpStop() {
+  try {
+    await api("/api/ftp/stop", { body: {} });
+    toast("FTP server stopped", "warn");
+    refreshFtp();
+  } catch (err) { toast("FTP: " + err.message, "bad"); }
+}
+
+function renderAgentHint() {
+  const c = state.counters || { busy: 0, pull: 0, scp: 0 };
+  $("#ag-hint").textContent =
+    `${c.busy} busy · ${c.pull} pull sessions · ${c.scp} SCP files`;
+}
+
+async function loadAgents() {
+  try {
+    const s = await api("/api/settings");
+    $("#ag-input-slots").value = s.transfer_slots || 5;
+    $("#ag-input-workers").value = s.install_workers || 10;
+    $("#ag-input-large").value = s.large_slots || 3;
+    $("#ag-input-staged").checked = s.staged_rollout !== false;
+  } catch (err) { /* ignore */ }
+}
+
+async function saveAgents() {
+  try {
+    await api("/api/settings", { body: {
+      transfer_slots: Number($("#ag-input-slots").value) || 5,
+      install_workers: Number($("#ag-input-workers").value) || 10,
+      large_slots: Number($("#ag-input-large").value) || 3,
+      staged_rollout: $("#ag-input-staged").checked,
+    }});
+    toast("Transfer agents saved", "ok");
+    loadAgents();
+    refreshAgents();
+  } catch (err) { toast("Save failed: " + err.message, "bad"); }
+}
+
+async function refreshAgents() {
+  try {
+    const d = await api("/api/summary");
+    const a = d.agents || {};
+    state.counters.busy = a.active_transfers || 0;
+    state.counters.pull = (a.tftp_active || 0) + (a.ftp_active || 0);
+    renderAgentHint();
+  } catch (err) { /* ignore */ }
+}
+
+function tierLabel(tier) {
+  return tier === 2 ? "Core" : tier === 1 ? "Distribution" : "Access";
+}
+
+function renderRollout(rows) {
+  const body = $("#rollout-body");
+  if (!rows || !rows.length) {
+    body.innerHTML = '<tr class="empty"><td colspan="4">No devices in this location.</td></tr>';
+    $("#rollout-summary").textContent = "";
+    return;
+  }
+  body.innerHTML = rows.map(row => `<tr data-host="${esc(row.hostname)}">
+    <td>${row.tier === 0 ? 1 : row.tier === 1 ? 2 : 3}</td>
+    <td>${esc(row.hostname)} ${row.overridden ? '<span class="tag tag-custom">manual</span>' : ""}</td>
+    <td class="mono">${esc(row.ip)}</td>
+    <td><select class="tier-select" data-host="${esc(row.hostname)}">
+      ${[0, 1, 2].map(t => `<option value="${t}" ${row.tier === t ? "selected" : ""}>${tierLabel(t)}</option>`).join("")}
+    </select></td>
+  </tr>`).join("");
+  const counts = { 0: 0, 1: 0, 2: 0 };
+  rows.forEach(row => { counts[row.tier] = (counts[row.tier] || 0) + 1; });
+  $("#rollout-summary").textContent =
+    `${counts[0]} access · ${counts[1]} distribution · ${counts[2]} core`;
+}
+
+async function loadRolloutPlan() {
+  const location = $("#rollout-location").value;
+  if (!location) return;
+  try {
+    const d = await api("/api/rollout?location=" + encodeURIComponent(location));
+    renderRollout(d.devices || []);
+  } catch (err) { toast("Rollout: " + err.message, "bad"); }
+}
+
+async function saveRolloutPlan() {
+  const location = $("#rollout-location").value;
+  if (!location) { toast("Pick a location first", "warn"); return; }
+  const assignments = {};
+  $$("#rollout-body select.tier-select").forEach(sel => {
+    assignments[sel.dataset.host] = Number(sel.value);
+  });
+  try {
+    const d = await api("/api/rollout", { body: { location, assignments } });
+    renderRollout(d.devices || []);
+    toast("Rollout plan saved for " + location, "ok");
+  } catch (err) { toast("Save failed: " + err.message, "bad"); }
+}
+
+async function suggestTopology() {
+  const location = $("#rollout-location").value;
+  if (!location) { toast("Pick a location first", "warn"); return; }
+  const btn = $("#rollout-suggest");
+  btn.disabled = true;
+  btn.textContent = "Reading LLDP…";
+  try {
+    const d = await api("/api/topology", { body: { locations: [location] } });
+    const rows = (d.devices || []).map(row => ({ ...row, overridden: false }));
+    renderRollout(rows);
+    toast("Suggested from LLDP/CDP - review, then Save plan", "ok");
+  } catch (err) {
+    toast("LLDP read failed: " + err.message, "bad");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Suggest from LLDP";
+  }
+}
+
+async function runPreflight() {
+  const box = $("#preflight-result");
+  box.innerHTML = '<div class="hint">checking...</div>';
+  try {
+    const d = await api("/api/preflight", { body: {
+      locations: selectedLocations(),
+      hosts: $("#upgrade-hosts").value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean),
+    }});
+    const rows = [];
+    (d.devices || []).forEach(x => {
+      const problems = x.problems || [];
+      rows.push(`<div class="pf-row"><span class="${problems.length ? "pf-bad" : "pf-ok"}">${problems.length ? "BLOCK" : "OK"}</span>` +
+        `<b>${esc(x.hostname)}</b><span class="muted">${esc(x.model || "unscanned")}</span>` +
+        `<span>${esc(problems.join("; "))}</span></div>`);
+    });
+    (d.models || []).forEach(m => {
+      if ((m.problems || []).length) {
+        rows.push(`<div class="pf-row"><span class="pf-bad">MODEL</span><b>${esc(m.prefix)}</b>` +
+          `<span>${esc(m.problems.join("; "))}</span></div>`);
+      }
+    });
+    box.innerHTML = rows.join("") || '<div class="pf-ok">No problems found.</div>';
+  } catch (err) {
+    box.innerHTML = `<div class="pf-bad">${esc(err.message)}</div>`;
+  }
+}
+
+function pickInventory() {
+  $("#fleet-file").click();
+}
+
+function uploadInventory(file) {
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/inventory/inspect?name=" + encodeURIComponent(file.name));
+  xhr.setRequestHeader("Content-Type", "application/octet-stream");
+  if (authToken()) xhr.setRequestHeader("X-Auth-Token", authToken());
+  xhr.onload = () => {
+    let d = {};
+    try { d = JSON.parse(xhr.responseText || "{}"); } catch (e) { d = {}; }
+    if (xhr.status !== 200 || !d.ok) {
+      toast("Import failed: " + (d.error || xhr.status), "bad");
+      return;
+    }
+    showImportPreview(d);
+  };
+  xhr.onerror = () => toast("Import failed", "bad");
+  xhr.send(file);
+}
+
+function showImportPreview(d) {
+  const locations = d.locations || [];
+  if (!locations.length) {
+    openModal("Import", '<div class="pf-bad">No hostname/IP table found in this workbook.</div>');
+    return;
+  }
+  const rows = locations.map(l => `<div class="pf-row"><b>${esc(l.name)}</b>` +
+    `<span class="muted">${l.devices.length} device(s)</span>` +
+    `<span class="mono">${esc(l.devices.slice(0, 4).map(x => x.hostname).join(", "))}${l.devices.length > 4 ? " ..." : ""}</span></div>`).join("");
+  openModal("Import preview",
+    `<div class="hint">${d.total} device(s) in ${locations.length} location(s); ${d.skipped} row(s) skipped.</div>` + rows,
+    `<button class="btn btn-primary" id="import-apply">Write ${locations.length} location file(s)</button>`);
+  $("#import-apply").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/inventory/apply", { body: { locations } });
+      toast("Wrote " + (r.written || []).length + " location file(s)", "ok");
+      closeModal();
+      loadLocations();
+    } catch (err) { toast("Import failed: " + err.message, "bad"); }
+  });
+}
+
+async function showDeviceLog(host) {
+  openModal("Console - " + host, '<div class="hint">loading...</div>');
+  try {
+    const d = await api("/api/devices/" + encodeURIComponent(host) + "/log?lines=300");
+    $("#modal-body").innerHTML = `<pre class="diff">${esc((d.lines || []).join("\n"))}</pre>`;
+  } catch (err) {
+    $("#modal-body").innerHTML = `<div class="pf-bad">${esc(err.message)}</div>`;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  topology map                                                       */
+/* ------------------------------------------------------------------ */
+const MAP = { data: null, box: null, content: null, drag: null };
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function svgEl(name, attrs, text) {
+  const el = document.createElementNS(SVG_NS, name);
+  Object.entries(attrs || {}).forEach(([key, value]) => el.setAttribute(key, value));
+  if (text != null) el.textContent = text;
+  return el;
+}
+
+function layoutMap(data) {
+  const nodeW = 210, nodeH = 76, gapX = 250;
+  const rowsY = { 2: 40, 1: 240, 0: 440, 3: 650 };
+  const groups = { 2: [], 1: [], 0: [], 3: [] };
+  data.nodes.forEach(node => {
+    const tier = [0, 1, 2].includes(node.tier) ? node.tier : 0;
+    groups[tier].push(node);
+  });
+  const known = new Set(data.nodes.map(node => node.id.toUpperCase()));
+  const unmanaged = [];
+  data.edges.forEach(edge => {
+    if (!edge.target_managed && !known.has(edge.target.toUpperCase())
+        && !unmanaged.some(item => item.id === edge.target)) {
+      unmanaged.push({ id: edge.target, ip: edge.ip || "", tier: 3, unmanaged: true });
+    }
+  });
+  groups[3] = unmanaged;
+
+  const pos = {};
+  [2, 1, 0, 3].forEach(tier => {
+    groups[tier].sort((a, b) => a.id.localeCompare(b.id));
+    groups[tier].forEach((node, index) => {
+      pos[node.id] = { x: 60 + index * gapX, y: rowsY[tier], tier };
+    });
+  });
+  const widest = Math.max(...Object.values(pos).map(item => item.x), 0) + nodeW + 80;
+  return { pos, width: Math.max(900, widest), height: 790, nodeW, nodeH };
+}
+
+function applyMapBox() {
+  const svg = $("#map-svg");
+  if (!svg || !MAP.box) return;
+  svg.setAttribute("viewBox", `${MAP.box.x} ${MAP.box.y} ${MAP.box.w} ${MAP.box.h}`);
+  svg.setAttribute("preserveAspectRatio", "xMidYMin meet");
+}
+
+function nodeSub(node) {
+  return [node.ip, node.model].filter(Boolean).join(" · ");
+}
+
+function nodeFoot(node) {
+  const bits = [];
+  if (node.version) bits.push(node.version);
+  if (node.poe) bits.push(`PoE ${node.poe.used}/${node.poe.available} W`);
+  if (node.macs != null) bits.push(`${node.macs} MAC`);
+  return bits.join(" · ");
+}
+
+function renderMap() {
+  const svg = $("#map-svg");
+  const data = MAP.data;
+  if (!data) return;
+  const layout = layoutMap(data);
+  MAP.content = layout;
+  MAP.box = { x: 0, y: 0, w: layout.width, h: layout.height };
+  applyMapBox();
+  svg.innerHTML = "";
+
+  const linkLayer = svgEl("g");
+  const nodeLayer = svgEl("g");
+  svg.appendChild(linkLayer);
+  svg.appendChild(nodeLayer);
+
+  const centre = id => {
+    const point = layout.pos[id];
+    return point ? { x: point.x + layout.nodeW / 2, y: point.y + layout.nodeH / 2 } : null;
+  };
+
+  data.edges.forEach(edge => {
+    const from = centre(edge.source);
+    const to = centre(edge.target);
+    if (!from || !to) return;
+    linkLayer.appendChild(svgEl("line", {
+      x1: from.x, y1: from.y, x2: to.x, y2: to.y,
+      class: "map-link" + (edge.target_managed ? "" : " unmanaged"),
+    }));
+    const label = [edge.local_port, edge.remote_port].filter(Boolean).join(" ↔ ");
+    if (label) {
+      linkLayer.appendChild(svgEl("text", {
+        x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 - 4,
+        "text-anchor": "middle", class: "link-label",
+      }, label));
+    }
+  });
+
+  const byId = {};
+  data.nodes.forEach(node => { byId[node.id] = node; });
+  Object.keys(layout.pos).forEach(id => {
+    const point = layout.pos[id];
+    const node = byId[id] || { id, ip: "", unmanaged: true };
+    const group = svgEl("g", { class: "map-node", "data-id": id, "data-ip": node.ip || "" });
+    const tierClass = node.unmanaged ? "tu" : "t" + point.tier;
+    group.appendChild(svgEl("rect", {
+      x: point.x, y: point.y, width: layout.nodeW, height: layout.nodeH,
+      rx: 12, class: "node-rect " + tierClass,
+    }));
+    group.appendChild(svgEl("text", { x: point.x + 12, y: point.y + 24, class: "node-title" },
+                            id.slice(0, 26)));
+    group.appendChild(svgEl("text", { x: point.x + 12, y: point.y + 42, class: "node-sub" },
+                            nodeSub(node).slice(0, 34)));
+    group.appendChild(svgEl("text", { x: point.x + 12, y: point.y + 60, class: "node-sub" },
+                            nodeFoot(node).slice(0, 36)));
+    if (node.unmanaged) {
+      group.appendChild(svgEl("text", {
+        x: point.x + layout.nodeW - 12, y: point.y + 24,
+        "text-anchor": "end", class: "node-badge",
+      }, "UNMANAGED"));
+    }
+    nodeLayer.appendChild(group);
+  });
+  applyMapSearch();
+}
+
+function applyMapSearch() {
+  const query = ($("#map-search").value || "").trim().toLowerCase();
+  $$("#map-svg .map-node").forEach(group => {
+    const hit = !query || group.dataset.id.toLowerCase().includes(query)
+      || (group.dataset.ip || "").includes(query);
+    group.classList.toggle("dim", !!query && !hit);
+    group.classList.toggle("hit", !!query && hit);
+  });
+}
+
+function showMapDetail(id) {
+  const node = (MAP.data.nodes || []).find(item => item.id === id);
+  if (!node) return;
+  $("#map-detail-card").style.display = "block";
+  $("#map-detail-title").textContent = node.id;
+  const rows = [
+    ["IP", node.ip || "—"],
+    ["Model", node.model || "—"],
+    ["Version", node.version || "—"],
+    ["Tier", ["Access", "Distribution", "Core"][node.tier] || "—"],
+    ["PoE", node.poe ? `${node.poe.used} W of ${node.poe.available} W` : "—"],
+    ["MAC entries", node.macs != null ? String(node.macs) : "—"],
+  ];
+  if (node.error) rows.push(["Error", node.error]);
+  const links = (node.neighbors || []).map(item =>
+    `<tr><td class="mono">${esc(item.local_port || "—")}</td>` +
+    `<td>${esc(item.remote || "—")}</td>` +
+    `<td class="mono">${esc(item.remote_port || "—")}</td></tr>`).join("");
+  $("#map-detail-body").innerHTML =
+    rows.map(([key, value]) =>
+      `<div class="run-line"><span class="muted">${esc(key)}</span><span>${esc(value)}</span></div>`).join("") +
+    (links
+      ? `<div class="table-wrap" style="margin-top:12px"><table class="table">` +
+        `<thead><tr><th>Local port</th><th>Neighbour</th><th>Remote port</th></tr></thead>` +
+        `<tbody>${links}</tbody></table></div>`
+      : "");
+}
+
+async function collectMap() {
+  const location = $("#map-location").value;
+  if (!location) { toast("Pick a location first", "warn"); return; }
+  const btn = $("#map-collect");
+  btn.disabled = true;
+  btn.textContent = "Collecting…";
+  try {
+    const data = await api("/api/map", { body: { locations: [location] } });
+    MAP.data = data;
+    $("#map-empty").style.display = "none";
+    $("#map-status").textContent =
+      `${data.nodes.length} switches · ${data.edges.length} links · ${data.collected}`;
+    renderMap();
+    toast("Map collected", "ok");
+  } catch (err) {
+    toast("Map failed: " + err.message, "bad");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Collect map";
+  }
+}
+
+function resetMapView() {
+  if (!MAP.content) return;
+  MAP.box = { x: 0, y: 0, w: MAP.content.width, h: MAP.content.height };
+  applyMapBox();
+}
+
+function exportMapSvg() {
+  if (!MAP.data || !MAP.content) { toast("Collect a map first", "warn"); return; }
+  const clone = $("#map-svg").cloneNode(true);
+  clone.setAttribute("xmlns", SVG_NS);
+  clone.setAttribute("width", MAP.content.width);
+  clone.setAttribute("height", MAP.content.height);
+  clone.setAttribute("viewBox", `0 0 ${MAP.content.width} ${MAP.content.height}`);
+  const style = svgEl("style", {});
+  style.textContent =
+    ".node-rect{fill:#131c31;stroke:#5b8cff;stroke-width:1.5}" +
+    ".node-rect.t0{stroke:#34d399}.node-rect.t1{stroke:#5b8cff}.node-rect.t2{stroke:#8b5cf6}" +
+    ".node-rect.tu{fill:#0e1526;stroke:#7f8ca6;stroke-dasharray:5 4}" +
+    ".node-title{fill:#e8edf7;font:650 13.5px sans-serif}" +
+    ".node-sub{fill:#8b97b0;font:11.5px monospace}" +
+    ".node-badge{fill:#7f8ca6;font:10px sans-serif}" +
+    ".map-link{stroke:#8b97b0;stroke-width:1.6}" +
+    ".map-link.unmanaged{stroke-dasharray:4 4}" +
+    ".link-label{fill:#7f8ca6;font:10px monospace}";
+  const background = svgEl("rect", {
+    x: 0, y: 0, width: MAP.content.width, height: MAP.content.height, fill: "#0b1220",
+  });
+  clone.insertBefore(background, clone.firstChild);
+  clone.insertBefore(style, clone.firstChild);
+  const blob = new Blob([clone.outerHTML], { type: "image/svg+xml" });
+  const anchor = document.createElement("a");
+  anchor.href = URL.createObjectURL(blob);
+  anchor.download = "topology.svg";
+  anchor.click();
+  URL.revokeObjectURL(anchor.href);
+}
+
+/* ------------------------------------------------------------------ */
+/*  wiring                                                             */
+/* ------------------------------------------------------------------ */
+function wire() {
+  $("#nav").addEventListener("click", () => setTimeout(route, 0));
+
+  $("#fleet-location").addEventListener("change", loadFleet);
+  $("#fleet-scan").addEventListener("click", scanFleet);
+
+  $("#upgrade-locations").addEventListener("change", ev => {
+    const box = ev.target.closest('input[type="checkbox"]');
+    if (!box) return;
+    if (box.checked) state.selected.add(box.value);
+    else state.selected.delete(box.value);
+  });
+
+  $("#method-seg").addEventListener("click", ev => {
+    const btn = ev.target.closest("button[data-method]");
+    if (!btn) return;
+    state.methodTouched = true;
+    setMethod(btn.dataset.method);
+  });
+
+  $("#run-start").addEventListener("click", startRun);
+  $("#run-stop").addEventListener("click", stopRun);
+  $("#overview-stop").addEventListener("click", stopRun);
+
+  $("#tftp-start").addEventListener("click", tftpStart);
+  $("#tftp-stop").addEventListener("click", tftpStop);
+
+  $("#model-save").addEventListener("click", saveModel);
+  $("#models-body").addEventListener("click", ev => {
+    const btn = ev.target.closest("button[data-del]");
+    if (btn) deleteModel(btn.dataset.del);
+  });
+
+  $("#fw-upload").addEventListener("click", uploadFirmware);
+  $("#fw-body").addEventListener("click", ev => {
+    const btn = ev.target.closest("button[data-fwdel]");
+    if (btn) deleteFirmware(btn.dataset.fwdel);
+  });
+
+  $("#log-filter").addEventListener("change", () => renderLogs());
+  $("#log-clear").addEventListener("click", () => {
+    state.events = [];
+    state.lastSeq = 0;
+    renderLogs();
+    toast("View cleared", "warn");
+  });
+
+  $("#set-save").addEventListener("click", saveSettings);
+  $("#cred-save").addEventListener("click", saveCredentials);
+  $("#diag-test").addEventListener("click", runSelfTest);
+
+  $("#modal-close").addEventListener("click", closeModal);
+  $("#modal-mask").addEventListener("click", ev => {
+    if (ev.target === $("#modal-mask")) closeModal();
+  });
+  document.addEventListener("keydown", ev => {
+    if (ev.key === "Escape") closeModal();
+  });
+
+  $("#cfg-refresh").addEventListener("click", loadConfigs);
+  $("#cfg-body").addEventListener("click", ev => {
+    const btn = ev.target.closest("button[data-act]");
+    if (!btn) return;
+    const name = btn.dataset.name;
+    const host = btn.dataset.host;
+    if (btn.dataset.act === "view") cfgView(name);
+    if (btn.dataset.act === "diff") cfgDiff(name, host, btn.dataset.ip);
+    if (btn.dataset.act === "restore") cfgRestore(name, host, btn.dataset.ip);
+  });
+
+  $("#fleet-import").addEventListener("click", pickInventory);
+  $("#fleet-file").addEventListener("change", ev => {
+    const file = ev.target.files[0];
+    if (file) uploadInventory(file);
+    ev.target.value = "";
+  });
+
+  $("#scp-start").addEventListener("click", scpStart);
+  $("#scp-stop").addEventListener("click", scpStop);
+  $("#ftp-start").addEventListener("click", ftpStart);
+  $("#ftp-stop").addEventListener("click", ftpStop);
+  $("#ag-save").addEventListener("click", saveAgents);
+
+  $("#preflight-run").addEventListener("click", runPreflight);
+
+  $("#rollout-load").addEventListener("click", loadRolloutPlan);
+  $("#rollout-save").addEventListener("click", saveRolloutPlan);
+  $("#rollout-suggest").addEventListener("click", suggestTopology);
+  $("#rollout-location").addEventListener("change", loadRolloutPlan);
+
+  $("#device-grid").addEventListener("click", ev => {
+    const card = ev.target.closest(".device-card[data-host]");
+    if (card) showDeviceLog(card.dataset.host);
+  });
+
+  $("#cm-save").addEventListener("click", saveChangeSettings);
+  $("#sec-save").addEventListener("click", saveToken);
+
+  $("#map-collect").addEventListener("click", collectMap);
+  $("#map-search").addEventListener("input", applyMapSearch);
+  $("#map-export").addEventListener("click", exportMapSvg);
+  $("#map-reset").addEventListener("click", resetMapView);
+  $("#map-svg").addEventListener("click", ev => {
+    const group = ev.target.closest(".map-node");
+    if (group) showMapDetail(group.dataset.id);
+  });
+  $("#map-detail-close").addEventListener("click", () => {
+    $("#map-detail-card").style.display = "none";
+  });
+
+  const wrap = $("#map-wrap");
+  wrap.addEventListener("wheel", ev => {
+    if (!MAP.box) return;
+    ev.preventDefault();
+    const factor = ev.deltaY < 0 ? 0.9 : 1.1;
+    const box = MAP.box;
+    const cx = box.x + box.w / 2;
+    const cy = box.y + box.h / 2;
+    box.w *= factor;
+    box.h *= factor;
+    box.x = cx - box.w / 2;
+    box.y = cy - box.h / 2;
+    applyMapBox();
+  }, { passive: false });
+  wrap.addEventListener("pointerdown", ev => {
+    if (!MAP.box) return;
+    MAP.drag = { x: ev.clientX, y: ev.clientY, box: { ...MAP.box } };
+    wrap.classList.add("dragging");
+  });
+  wrap.addEventListener("pointermove", ev => {
+    if (!MAP.drag) return;
+    const rect = $("#map-svg").getBoundingClientRect();
+    const scale = MAP.box.w / Math.max(1, rect.width);
+    MAP.box.x = MAP.drag.box.x - (ev.clientX - MAP.drag.x) * scale;
+    MAP.box.y = MAP.drag.box.y - (ev.clientY - MAP.drag.y) * scale;
+    applyMapBox();
+  });
+  const endDrag = () => { MAP.drag = null; wrap.classList.remove("dragging"); };
+  wrap.addEventListener("pointerup", endDrag);
+  wrap.addEventListener("pointerleave", endDrag);
+}
+
+/* ------------------------------------------------------------------ */
+/*  boot                                                               */
+/* ------------------------------------------------------------------ */
+function tickClock() {
+  const now = new Date();
+  $("#clock").textContent = now.toLocaleTimeString([], { hour12: false });
+}
+
+async function poll() {
+  await pullLogs();
+  await refreshSummary();
+  if (state.route === "upgrade") await refreshUpgrade();
+  if (state.route === "transfers") {
+    await refreshTftp();
+    await refreshScp();
+    await refreshFtp();
+    await refreshAgents();
+  }
+}
+
+window.addEventListener("hashchange", route);
+document.addEventListener("DOMContentLoaded", () => {
+  wire();
+  route();
+  tickClock();
+  setInterval(tickClock, 1000);
+  poll();
+  setInterval(poll, 2000);
+  refreshOverviewFirmware();
+});

@@ -1,0 +1,130 @@
+# IOS-XE Upgrade Orchestrator
+
+A local Windows application for planning, running and recording Cisco switch
+firmware upgrades. It drives a fleet of Catalyst / Nexus switches over SSH,
+moves the image by SCP push, TFTP pull or FTP pull, and keeps a complete
+record of what changed.
+
+Everything runs on one PC. There is no server component, no account and no
+telemetry. The application ships with **no data** — an empty workspace is
+created next to the executable on first run.
+
+## Features
+
+**Upgrade engine**
+- IOS-XE install mode (`install add` / `activate` / `commit`) for Catalyst
+  9200 / 9200L / 9200CX / 9300 / 9500
+- Classic IOS bundle upgrades for WS-C2960X (boot variable, reload, verify,
+  automatic rollback to the previous image)
+- Stacked 2960X through `archive download-sw` over TFTP/FTP
+- State-driven install loop, no fixed sleeps; one command per poll
+- MD5 verification, post-reboot version check, config drift detection
+- Per-device retry limits and a fleet abort gate
+
+**Transfers**
+- SCP push (paramiko SFTP first, pscp as fallback)
+- Built-in TFTP server (RFC 1350, read-only)
+- Built-in FTP server (passive mode, read-only)
+- SCP collector that receives images and configs pushed from a switch
+- Configurable transfer slots, install workers and large-model slots
+
+**Fleet work**
+- Locations from simple `hostname=ip` files
+- Excel inventory import (any sheet with hostname / IP / location columns)
+- Read-only scan of model and version
+- Pre-flight image/platform compatibility check
+- Compliance view: on-target percentage and end-of-sale flags
+- Topology map from LLDP/CDP with links, ports, PoE budget and MAC counts
+
+**Change control**
+- Rollout order: access switches first, distribution, core last
+- Manual tier override per device, saved per location
+- Optional change-ticket requirement
+- Optional webhook notification (counts only by default)
+- Config snapshots before and after each upgrade, stored as
+  `backups/<location>/<ip>/<host>_<run>_pre|post.cfg`
+- CSV/JSON reports, rollback procedure per run
+
+## Requirements
+
+The released `IOSXE-Upgrade-Orchestrator.exe` is self-contained: Windows 10/11 x64, no Python needed.
+
+To run from source: Python 3.10+ and
+
+```
+pip install -r requirements.txt
+python app.py
+```
+
+## Build
+
+```
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+This produces `dist\IOSXE-Upgrade-Orchestrator.exe` with PyInstaller. `pscp.exe` is **not** committed
+(see `tools/`); place a copy there before building if you want the SCP
+fallback bundled. SFTP is used first and needs nothing extra.
+
+## Run
+
+```
+IOSXE-Upgrade-Orchestrator.exe
+IOSXE-Upgrade-Orchestrator.exe --port 8080 --base "D:\SwitchWorkspace"
+IOSXE-Upgrade-Orchestrator.exe --host 0.0.0.0 --token <long-random-string>
+IOSXE-Upgrade-Orchestrator.exe --tls-cert server.pem --tls-key server.key
+```
+
+Open <http://127.0.0.1:8080>.
+
+On first run a `workspace` folder is created next to the executable, holding
+`locations\`, `firmware\`, `backups\`, `reports\`, `logs\`, `state\` and
+`collected\`.
+
+### First steps
+
+1. **Settings → Credentials** — SSH username, password, enable password
+2. **Models → Firmware images** — upload the `.bin` / `.SPA.bin` files
+3. **Models** — add any model that is not built in
+4. **Fleet** — pick a location (or import Excel) and scan
+5. **Upgrade** — choose locations, transfer method, optional ticket,
+   run pre-flight, then start
+
+## Ports
+
+| Port | Service | Default |
+|---|---|---|
+| 8080/tcp | Web UI | 127.0.0.1 only |
+| 69/udp | TFTP server | configurable |
+| 21/tcp | FTP server | configurable |
+| 2022/tcp | SCP collector | configurable |
+| 22/tcp | outbound to switches | — |
+
+Allow the server ports inbound only from the switch management VLAN.
+
+## Security
+
+- Binds to 127.0.0.1 unless `--host` is given; binding beyond loopback
+  without a token prints a warning
+- Set an API token before LAN exposure; HTTPS uses your own certificate
+- Credentials live in memory only and are never written to disk
+- Cross-origin POSTs are refused; static files are confined to the app folder
+- Uploads must be `.bin` and are stored by basename
+- Path traversal is rejected on every file endpoint
+- FTP is plaintext — use it only on a trusted management VLAN
+- Config restore is additive: it applies missing lines, never removes any
+
+## Verification
+
+- 31 functional checks: navigation, every API, TFTP/FTP downloads, SCP
+  receive, firmware upload, Excel import, manual agent counts, rollout plan,
+  LLDP topology, topology map, access-before-core wave order, three full
+  upgrade runs, backups by location and IP, token enforcement, keep-alive
+- 52 orchestrator self-tests (console self-tests are available
+  through the console)
+- 11 security probes: traversal, upload, injection, auth, secrets, CSRF,
+  headers
+
+## Licence
+
+Proprietary. All rights reserved. See `LICENSE`.

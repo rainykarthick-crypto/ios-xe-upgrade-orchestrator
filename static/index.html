@@ -1,0 +1,652 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IOS-XE Upgrade Orchestrator</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">IX</div>
+      <div class="brand-text">
+        <div class="brand-title">IOS-XE Orchestrator</div>
+        <div class="brand-sub">Cisco switch fleet</div>
+      </div>
+    </div>
+
+    <nav id="nav">
+      <a href="#/overview" data-route="overview">
+        <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>Overview</span>
+      </a>
+      <a href="#/fleet" data-route="fleet">
+        <svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.05" y2="6.5"/><line x1="6" y1="17.5" x2="6.05" y2="17.5"/></svg>
+        <span>Fleet</span>
+      </a>
+      <a href="#/upgrade" data-route="upgrade">
+        <svg viewBox="0 0 24 24"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.4 18.4A5 5 0 0 0 18 9h-1.3A8 8 0 1 0 3 16.3"/></svg>
+        <span>Upgrade</span>
+      </a>
+      <a href="#/transfers" data-route="transfers">
+        <svg viewBox="0 0 24 24"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+        <span>Transfers</span>
+      </a>
+      <a href="#/models" data-route="models">
+        <svg viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+        <span>Models</span>
+      </a>
+      <a href="#/configs" data-route="configs">
+        <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/></svg>
+        <span>Configs</span>
+      </a>
+      <a href="#/compliance" data-route="compliance">
+        <svg viewBox="0 0 24 24"><path d="M22 11.1V12a10 10 0 1 1-5.9-9.1"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+        <span>Compliance</span>
+      </a>
+      <a href="#/map" data-route="map">
+        <svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.6" y1="10.5" x2="15.4" y2="6.5"/><line x1="8.6" y1="13.5" x2="15.4" y2="17.5"/></svg>
+        <span>Map</span>
+      </a>
+      <a href="#/logs" data-route="logs">
+        <svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span>Logs</span>
+      </a>
+      <a href="#/settings" data-route="settings">
+        <svg viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+        <span>Settings</span>
+      </a>
+    </nav>
+
+    <div class="sidebar-foot">
+      <span id="conn-dot" class="dot"></span>
+      <span id="conn-text">connecting…</span>
+    </div>
+  </aside>
+
+  <main>
+    <header class="topbar">
+      <div>
+        <h1 id="page-title">Overview</h1>
+        <p id="page-sub">Fleet status at a glance</p>
+      </div>
+      <div class="top-actions">
+        <span id="run-pill" class="pill pill-idle">idle</span>
+        <span id="clock" class="clock"></span>
+      </div>
+    </header>
+
+    <div id="toasts" class="toasts"></div>
+
+    <!-- ================= OVERVIEW ================= -->
+    <section class="page" data-page="overview">
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">Devices</div>
+          <div class="kpi-value" id="kpi-devices">0</div>
+          <div class="kpi-foot"><span id="kpi-queued">0</span> queued</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Completed</div>
+          <div class="kpi-value ok" id="kpi-done">0</div>
+          <div class="kpi-foot">upgrade finished</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">In flight</div>
+          <div class="kpi-value accent" id="kpi-active">0</div>
+          <div class="kpi-foot">transfer / install</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Failed</div>
+          <div class="kpi-value bad" id="kpi-failed">0</div>
+          <div class="kpi-foot">needs attention</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>Current run</h2>
+            <span class="muted" id="run-id">no run yet</span>
+          </div>
+          <div class="run-line">
+            <span class="muted">Mode</span><span id="run-mode">—</span>
+          </div>
+          <div class="run-line">
+            <span class="muted">Elapsed</span><span id="run-elapsed">—</span>
+          </div>
+          <div class="run-line">
+            <span class="muted">Phase</span><span id="run-phase">—</span>
+          </div>
+          <div class="progress"><div class="progress-fill" id="run-bar" style="width:0%"></div></div>
+          <div class="btn-row">
+            <a class="btn btn-primary" href="#/upgrade">Open upgrade</a>
+            <button class="btn btn-ghost" id="overview-stop">Stop</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>TFTP server</h2>
+            <span id="ov-tftp-pill" class="pill pill-idle">stopped</span>
+          </div>
+          <div class="run-line"><span class="muted">Listen</span><span id="ov-tftp-addr">0.0.0.0:69</span></div>
+          <div class="run-line"><span class="muted">Served</span><span id="ov-tftp-done">0 file(s)</span></div>
+          <div class="run-line"><span class="muted">Active</span><span id="ov-tftp-active">0</span></div>
+          <div class="run-line"><span class="muted">Firmware</span><span id="ov-fw-count">0 image(s)</span></div>
+          <div class="btn-row">
+            <a class="btn btn-ghost" href="#/transfers">Manage transfers</a>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Recent activity</h2>
+          <a class="link" href="#/logs">View all</a>
+        </div>
+        <ul class="activity" id="activity-list"></ul>
+      </div>
+    </section>
+
+    <!-- ================= FLEET ================= -->
+    <section class="page" data-page="fleet">
+      <div class="card">
+        <div class="card-head">
+          <h2>Inventory</h2>
+          <span class="muted" id="fleet-dir"></span>
+        </div>
+        <div class="form-row">
+          <label class="field">
+            <span>Location</span>
+            <select id="fleet-location"></select>
+          </label>
+          <button class="btn btn-primary" id="fleet-scan">Scan devices</button>
+          <button class="btn btn-ghost" id="fleet-import">Import Excel</button>
+          <input type="file" id="fleet-file" accept=".xlsx,.xlsm" hidden>
+          <span class="hint">Read-only. Uses the credentials saved on the Settings page.</span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr><th>Hostname</th><th>IP</th><th>Model</th><th>Current</th><th>Target</th><th>Status</th></tr>
+            </thead>
+            <tbody id="fleet-body">
+              <tr class="empty"><td colspan="6">Select a location and scan to read the fleet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= UPGRADE ================= -->
+    <section class="page" data-page="upgrade">
+      <div class="card">
+        <div class="card-head">
+          <h2>New upgrade run</h2>
+          <span class="muted" id="upgrade-target"></span>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>Locations</span>
+            <div id="upgrade-locations" class="checklist"></div>
+          </label>
+          <label class="field">
+            <span>Ad-hoc devices <em>(hostname=ip, one per line)</em></span>
+            <textarea id="upgrade-hosts" rows="4" placeholder="SW1=10.0.0.1"></textarea>
+          </label>
+          <div class="field">
+            <span>Transfer method</span>
+            <div class="segmented" id="method-seg">
+              <button type="button" data-method="scp" class="active">SCP push</button>
+              <button type="button" data-method="tftp">TFTP pull</button>
+              <button type="button" data-method="ftp">FTP pull</button>
+            </div>
+            <small class="hint" id="method-hint">The console copies the image to the switch over SSH.</small>
+          </div>
+          <div class="field">
+            <span>Options</span>
+            <label class="check"><input type="checkbox" id="opt-dry"> Dry run (read-only)</label>
+            <label class="check"><input type="checkbox" id="opt-hash" checked> Verify image MD5</label>
+          </div>
+        </div>
+        <div class="form-grid" style="margin-top:12px">
+          <label class="field">
+            <span>Change ticket</span>
+            <input id="run-ticket" placeholder="CHG-000123">
+          </label>
+          <div class="field">
+            <span>Pre-flight</span>
+            <div class="btn-row" style="margin-top:0">
+              <button class="btn btn-ghost" id="preflight-run">Check images</button>
+              <span class="hint">Image / platform match, image on disk, scan state.</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button class="btn btn-primary" id="run-start">Start upgrade</button>
+          <button class="btn btn-danger" id="run-stop">Stop</button>
+          <span class="hint" id="run-note"></span>
+        </div>
+        <div id="preflight-result" class="preflight"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Rollout order</h2>
+          <span class="muted" id="rollout-summary">access switches first, core last</span>
+        </div>
+        <div class="form-row">
+          <label class="field"><span>Location</span><select id="rollout-location"></select></label>
+          <button class="btn btn-ghost" id="rollout-load">Load plan</button>
+          <button class="btn btn-ghost" id="rollout-suggest">Suggest from LLDP</button>
+          <button class="btn btn-primary" id="rollout-save">Save plan</button>
+        </div>
+        <div class="table-wrap" style="margin-top:12px">
+          <table class="table">
+            <thead><tr><th>Wave</th><th>Hostname</th><th>IP</th><th>Tier</th></tr></thead>
+            <tbody id="rollout-body">
+              <tr class="empty"><td colspan="4">Load a location to see its order.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Live progress</h2>
+          <span class="muted" id="live-count">0 device(s)</span>
+        </div>
+        <div class="progress"><div class="progress-fill" id="live-bar" style="width:0%"></div></div>
+        <div class="device-grid" id="device-grid">
+          <div class="empty">No devices in a run yet.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Device console</h2></div>
+        <pre class="console" id="device-console">waiting for devices…</pre>
+      </div>
+    </section>
+
+    <!-- ================= TRANSFERS ================= -->
+    <section class="page" data-page="transfers">
+      <div class="card">
+        <div class="card-head">
+          <h2>Transfer agents</h2>
+          <span class="muted">set the counts here, then Save - applied on the next run</span>
+        </div>
+        <div class="form-row">
+          <label class="field"><span>Transfer slots</span><input id="ag-input-slots" type="number" min="1" max="50" value="5"></label>
+          <label class="field"><span>Install workers</span><input id="ag-input-workers" type="number" min="1" max="50" value="10"></label>
+          <label class="field"><span>Large-model slots</span><input id="ag-input-large" type="number" min="1" max="50" value="3"></label>
+          <label class="check"><input type="checkbox" id="ag-input-staged" checked> Staged rollout</label>
+          <button class="btn btn-primary" id="ag-save">Save agents</button>
+          <span class="hint" id="ag-hint">0 busy · 0 pull sessions · 0 SCP files</span>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>TFTP server — serve to switch</h2>
+            <span id="tftp-pill" class="pill pill-idle">stopped</span>
+          </div>
+          <div class="form-row">
+            <label class="field"><span>Bind address</span><input id="tftp-host" value="0.0.0.0"></label>
+            <label class="field"><span>Port</span><input id="tftp-port" type="number" value="69"></label>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-primary" id="tftp-start">Start server</button>
+            <button class="btn btn-ghost" id="tftp-stop">Stop</button>
+          </div>
+          <div class="run-line"><span class="muted">Root</span><span id="tftp-root" class="mono">—</span></div>
+          <div class="run-line"><span class="muted">Completed</span><span id="tftp-completed">0</span></div>
+          <div class="run-line"><span class="muted">Failed</span><span id="tftp-failed">0</span></div>
+          <div class="run-line"><span class="muted">Bytes served</span><span id="tftp-bytes">0</span></div>
+          <p class="hint" id="tftp-error"></p>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>FTP server — serve to switch</h2>
+            <span id="ftp-pill" class="pill pill-idle">stopped</span>
+          </div>
+          <div class="form-row">
+            <label class="field"><span>Bind address</span><input id="ftp-host" value="0.0.0.0"></label>
+            <label class="field"><span>Port</span><input id="ftp-port" type="number" value="21"></label>
+            <label class="field"><span>User</span><input id="ftp-user" value="collector"></label>
+            <label class="field"><span>Password</span><input id="ftp-pass" type="password" autocomplete="new-password"></label>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-primary" id="ftp-start">Start FTP</button>
+            <button class="btn btn-ghost" id="ftp-stop">Stop</button>
+          </div>
+          <div class="run-line"><span class="muted">Served</span><span id="ftp-completed">0</span></div>
+          <div class="run-line"><span class="muted">Bytes</span><span id="ftp-bytes">0</span></div>
+          <p class="hint" id="ftp-error"></p>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>SCP collector — receive from switch</h2>
+            <span id="scp-pill" class="pill pill-idle">stopped</span>
+          </div>
+          <div class="form-row">
+            <label class="field"><span>Bind address</span><input id="scp-host" value="0.0.0.0"></label>
+            <label class="field"><span>Port</span><input id="scp-port" type="number" value="2022"></label>
+            <label class="field"><span>Collector user</span><input id="scp-user" value="collector"></label>
+            <label class="field"><span>Collector password</span><input id="scp-pass" type="password" autocomplete="new-password"></label>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-primary" id="scp-start">Start collector</button>
+            <button class="btn btn-ghost" id="scp-stop">Stop</button>
+          </div>
+          <div class="run-line"><span class="muted">Files received</span><span id="scp-completed">0</span></div>
+          <div class="run-line"><span class="muted">Bytes received</span><span id="scp-bytes">0</span></div>
+          <p class="hint" id="scp-error"></p>
+          <div class="table-wrap" style="margin-top:12px">
+            <table class="table">
+              <thead><tr><th>File</th><th>Size</th><th>Modified</th></tr></thead>
+              <tbody id="scp-files"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Commands the switch runs</h2></div>
+          <pre class="console small">copy tftp://&lt;console-ip&gt;/&lt;image&gt; flash:&lt;image&gt;
+copy ftp://user:pass@&lt;console-ip&gt;/&lt;image&gt; flash:&lt;image&gt;
+copy flash:&lt;file&gt; scp://&lt;user&gt;@&lt;console-ip&gt;/
+verify /md5 flash:&lt;image&gt;</pre>
+          <ul class="tips">
+            <li>Choose <b>TFTP pull</b> or <b>FTP pull</b> on the Upgrade page; the console starts that server automatically.</li>
+            <li>Allow inbound UDP <span id="tip-port">69</span> (TFTP), TCP 21 (FTP) and TCP 2022 (SCP) from the switch VLAN.</li>
+            <li>Ports other than the default must be written as <span class="mono">tftp://ip:port/file</span>.</li>
+            <li>TFTP and FTP only serve files; uploads are refused. SCP only receives.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Active transfers</h2></div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>File</th><th>Client</th><th>Progress</th><th>State</th></tr></thead>
+            <tbody id="tftp-active">
+              <tr class="empty"><td colspan="4">No transfer in progress.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= MODELS ================= -->
+    <section class="page" data-page="models">
+      <div class="card">
+        <div class="card-head">
+          <h2>Firmware images</h2>
+          <span class="muted mono" id="fw-dir-label"></span>
+        </div>
+        <div class="form-row">
+          <label class="field">
+            <span>Image file</span>
+            <input type="file" id="fw-file" accept=".bin">
+          </label>
+          <button class="btn btn-primary" id="fw-upload">Upload image</button>
+          <span class="hint" id="fw-status">Stored in the firmware folder and used by both SCP and TFTP.</span>
+        </div>
+        <div class="progress" id="fw-progress-wrap" style="display:none">
+          <div class="progress-fill" id="fw-progress"></div>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr><th>Image</th><th>Size</th><th>Modified</th><th>Used by</th><th></th></tr>
+            </thead>
+            <tbody id="fw-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Model and target firmware</h2>
+          <span class="muted" id="models-fw-dir"></span>
+        </div>
+        <div class="form-grid">
+          <label class="field"><span>Model prefix</span><input id="model-prefix" placeholder="WS-C2960X"></label>
+          <label class="field"><span>Target version</span><input id="model-version" placeholder="15.2(7)E14"></label>
+          <label class="field"><span>Image filename</span><input id="model-image" placeholder="c2960x-universalk9-mz.152-7.E14.bin"></label>
+          <label class="field">
+            <span>Platform family</span>
+            <select id="model-family">
+              <option value="auto">Detect automatically</option>
+              <option value="classic">Classic IOS (bundle boot)</option>
+              <option value="lite">IOS-XE lite</option>
+              <option value="full">IOS-XE full</option>
+            </select>
+          </label>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="model-save">Save model</button>
+          <span class="hint">Saved to models.json in the base directory and used by both this console and the CLI.</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Catalogue</h2><span class="muted" id="models-count"></span></div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr><th>Prefix</th><th>Family</th><th>Target</th><th>Image</th><th>On disk</th><th>Source</th><th></th></tr>
+            </thead>
+            <tbody id="models-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= CONFIGS ================= -->
+    <section class="page" data-page="configs">
+      <div class="card">
+        <div class="card-head">
+          <h2>Config backups</h2>
+          <span class="muted mono" id="cfg-dir"></span>
+        </div>
+        <div class="form-row">
+          <button class="btn btn-ghost" id="cfg-refresh">Refresh</button>
+          <span class="hint">Snapshots are written before every upgrade. View, compare with the live device, or re-apply missing lines.</span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Location</th><th>IP</th><th>Host</th><th>File</th><th>Phase</th><th>Size</th><th>Modified</th><th></th></tr></thead>
+            <tbody id="cfg-body">
+              <tr class="empty"><td colspan="8">No backups yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= COMPLIANCE ================= -->
+    <section class="page" data-page="compliance">
+      <div class="kpi-grid">
+        <div class="kpi"><div class="kpi-label">Scanned</div><div class="kpi-value" id="cmp-scanned">0</div><div class="kpi-foot">devices</div></div>
+        <div class="kpi"><div class="kpi-label">On target</div><div class="kpi-value ok" id="cmp-ok">0</div><div class="kpi-foot">devices</div></div>
+        <div class="kpi"><div class="kpi-label">Needs upgrade</div><div class="kpi-value accent" id="cmp-todo">0</div><div class="kpi-foot">devices</div></div>
+        <div class="kpi"><div class="kpi-label">EOL models</div><div class="kpi-value bad" id="cmp-eol">0</div><div class="kpi-foot">in catalogue</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Fleet compliance</h2><span class="muted" id="cmp-note"></span></div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Model</th><th>Devices</th><th>On target</th><th>Compliance</th><th>Target</th><th>Lifecycle</th></tr></thead>
+            <tbody id="cmp-body"><tr class="empty"><td colspan="6">Scan a location to populate compliance.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Catalogue</h2><span class="muted">every supported model and its target</span></div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Prefix</th><th>Family</th><th>Target</th><th>Lifecycle</th></tr></thead>
+            <tbody id="cmp-cat"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= MAP ================= -->
+    <section class="page" data-page="map">
+      <div class="card">
+        <div class="card-head">
+          <h2>Topology map</h2>
+          <span class="muted" id="map-status">not collected</span>
+        </div>
+        <div class="form-row">
+          <label class="field"><span>Location</span><select id="map-location"></select></label>
+          <button class="btn btn-primary" id="map-collect">Collect map</button>
+          <label class="field"><span>Search</span><input id="map-search" placeholder="hostname or IP"></label>
+          <button class="btn btn-ghost" id="map-export">Export SVG</button>
+          <button class="btn btn-ghost" id="map-reset">Reset view</button>
+        </div>
+        <div class="map-legend">
+          <span class="lg lg-core"></span> Core
+          <span class="lg lg-dist"></span> Distribution
+          <span class="lg lg-access"></span> Access
+          <span class="lg lg-unmanaged"></span> Unmanaged neighbour
+        </div>
+        <div class="map-wrap" id="map-wrap">
+          <svg id="map-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+          <div class="empty map-empty" id="map-empty">Collect a location to draw its topology.</div>
+        </div>
+      </div>
+
+      <div class="card" id="map-detail-card" style="display:none">
+        <div class="card-head">
+          <h2 id="map-detail-title">Device</h2>
+          <button class="btn btn-ghost" id="map-detail-close">Close</button>
+        </div>
+        <div id="map-detail-body"></div>
+      </div>
+    </section>
+
+    <!-- ================= LOGS ================= -->
+    <section class="page" data-page="logs">
+      <div class="card">
+        <div class="card-head">
+          <h2>Activity log</h2>
+          <div class="form-row tight">
+            <select id="log-filter">
+              <option value="ALL">All levels</option>
+              <option value="OK">OK</option>
+              <option value="INFO">Info</option>
+              <option value="WARN">Warning</option>
+              <option value="ERROR">Error</option>
+            </select>
+            <button class="btn btn-ghost" id="log-clear">Clear view</button>
+          </div>
+        </div>
+        <div class="log-list" id="log-list"><div class="empty">No events yet.</div></div>
+      </div>
+    </section>
+
+    <!-- ================= SETTINGS ================= -->
+    <section class="page" data-page="settings">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h2>Workspace</h2></div>
+          <label class="field"><span>Base directory</span><input id="set-base"></label>
+          <div class="run-line"><span class="muted">Firmware</span><span id="set-fw" class="mono">—</span></div>
+          <div class="run-line"><span class="muted">Locations</span><span id="set-loc" class="mono">—</span></div>
+          <label class="field"><span>Default transfer method</span>
+            <select id="set-method">
+              <option value="scp">SCP push</option>
+              <option value="tftp">TFTP pull</option>
+              <option value="ftp">FTP pull</option>
+            </select>
+          </label>
+          <label class="field"><span>Default TFTP port</span><input id="set-port" type="number" value="69"></label>
+          <div class="form-row">
+            <label class="field"><span>FTP port</span><input id="set-ftp-port" type="number" value="21"></label>
+            <label class="field"><span>FTP user</span><input id="set-ftp-user" value="collector"></label>
+          </div>
+          <label class="field"><span>FTP password</span><input id="set-ftp-pass" type="password" autocomplete="new-password"></label>
+          <div class="form-row">
+            <label class="field"><span>Transfer slots</span><input id="set-slots" type="number" min="1" max="50" value="5"></label>
+            <label class="field"><span>Install workers</span><input id="set-workers" type="number" min="1" max="50" value="10"></label>
+            <label class="field"><span>Large-model slots</span><input id="set-large" type="number" min="1" max="50" value="3"></label>
+          </div>
+          <label class="check"><input type="checkbox" id="set-staged" checked> Staged rollout: access → distribution → core</label>
+          <label class="check"><input type="checkbox" id="set-hash" checked> Verify image MD5 by default</label>
+          <div class="btn-row"><button class="btn btn-primary" id="set-save">Save settings</button></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Credentials</h2><span class="pill pill-warn">memory only</span></div>
+          <label class="field"><span>SSH username</span><input id="cred-user" autocomplete="off"></label>
+          <label class="field"><span>SSH password</span><input id="cred-pass" type="password" autocomplete="new-password"></label>
+          <label class="field"><span>Enable password</span><input id="cred-enable" type="password" autocomplete="new-password"></label>
+          <p class="hint">Held in this process only; never written to disk. Rescans and runs reuse them.</p>
+          <div class="btn-row"><button class="btn btn-primary" id="cred-save">Save credentials</button></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h2>Change management</h2></div>
+          <label class="check"><input type="checkbox" id="cm-require"> Require a change ticket before a run</label>
+          <label class="field"><span>Default ticket</span><input id="cm-ticket" placeholder="CHG-000123"></label>
+          <label class="field"><span>Webhook URL (optional)</span><input id="cm-webhook" placeholder="https://outlook.office.com/webhook/..."></label>
+          <label class="check"><input type="checkbox" id="cm-redact" checked> Send counts only (no hostnames or IPs)</label>
+          <div class="btn-row"><button class="btn btn-primary" id="cm-save">Save change settings</button></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Access</h2><span class="pill pill-warn">LAN safety</span></div>
+          <label class="field"><span>API token <em>(blank = no auth)</em></span><input id="sec-token" placeholder="leave blank for localhost only"></label>
+          <p class="hint">When set, every API call needs this token. The browser asks once and keeps it for the session.</p>
+          <div class="run-line"><span class="muted">HTTPS</span><span class="mono">--tls-cert / --tls-key</span></div>
+          <div class="btn-row"><button class="btn btn-primary" id="sec-save">Save token</button></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Diagnostics</h2></div>
+        <div class="run-line"><span class="muted">Console</span><span id="diag-app">—</span></div>
+        <div class="run-line"><span class="muted">Orchestrator</span><span id="diag-orch">—</span></div>
+        <div class="run-line"><span class="muted">Python</span><span id="diag-py">—</span></div>
+        <div class="run-line"><span class="muted">pscp.exe</span><span id="diag-pscp">—</span></div>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="diag-test">Run self-tests</button>
+          <span class="hint" id="diag-result"></span>
+        </div>
+        <pre class="console small" id="diag-output"></pre>
+      </div>
+    </section>
+
+    <div class="modal-mask" id="modal-mask">
+      <div class="modal">
+        <div class="modal-head">
+          <h3 id="modal-title">Details</h3>
+          <button class="btn btn-ghost" id="modal-close">Close</button>
+        </div>
+        <div class="modal-body" id="modal-body"></div>
+        <div class="modal-foot" id="modal-foot"></div>
+      </div>
+    </div>
+
+  </main>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

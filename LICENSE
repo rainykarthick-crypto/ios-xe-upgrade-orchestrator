@@ -1,0 +1,28 @@
+Copyright (c) 2026. All rights reserved.
+
+PROPRIETARY AND CONFIDENTIAL
+
+This software and its source code are proprietary. No part of it may be
+copied, modified, distributed, sublicensed or published, in whole or in
+part, without the prior written permission of the copyright holder.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+This project bundles or links against third-party components that carry
+their own licences:
+
+  paramiko        LGPL-2.1
+  cryptography    Apache-2.0 / BSD
+  netmiko         MIT
+  openpyxl        MIT
+  PyInstaller     GPL-2.0 with bootloader exception
+  pscp.exe        PuTTY licence - not redistributed in this repository
+
+You are responsible for complying with those licences when distributing a
+built executable.
