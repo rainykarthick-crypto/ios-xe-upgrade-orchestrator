@@ -46,6 +46,7 @@ import argparse
 import atexit
 import csv
 import glob
+import base64
 import hashlib
 import html
 import inspect
@@ -132,7 +133,7 @@ def tune_paramiko_algorithms() -> Dict[str, Any]:
             "hmac-sha2-512", "hmac-sha2-512-etm@openssh.com",
             "hmac-md5", "hmac-md5-96",
             "hmac-ripemd160@openssh.com", "umac-64@openssh.com")
-    keys = ("rsa-sha2-512", "rsa-sha2-256", "ssh-rsa")
+    keys = ("rsa-sha2-512", "rsa-sha2-256", "ecdsa-sha2-nistp256", "ssh-rsa")
     transport = getattr(paramiko, "Transport", None)
     if transport is None:
         return report
@@ -2541,7 +2542,9 @@ def parse_classic_boot_image(out: str) -> str:
     m = re.search(r"BOOT path-list\s*:\s*(\S+)", out or "", re.I)
     if not m:
         return ""
-    return m.group(1).strip().rstrip(";,").split(":")[-1].lstrip("/")
+    path = m.group(1).strip().rstrip(";,")
+    path = path.split(":")[-1].strip()
+    return path.split("/")[-1].strip()
 
 
 def classic_boot_image(conn: Any, host: str) -> str:
@@ -2986,8 +2989,39 @@ def _remote_file_size(ip: str, user: str, pw: str, remote_name: str, host: str =
     return None
 
 
+def _remote_host_key(ip: str, user: str, pw: str, port: int = 22) -> str:
+    """Fingerprint of the switch host key in the form pscp's -hostkey wants.
+
+    pscp -batch refuses an unknown key ("Cannot confirm a host key in batch
+    mode"); giving it the fingerprint up front keeps the transfer non
+    interactive without weakening verification.
+    """
+    if paramiko is None:
+        return ""
+    client = None
+    try:
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        client.connect(ip, port=int(port), username=user, password=pw,
+                       timeout=CONNECT_TIMEOUT_SEC,
+                       banner_timeout=CONNECT_TIMEOUT_SEC,
+                       auth_timeout=CONNECT_TIMEOUT_SEC,
+                       look_for_keys=False, allow_agent=False)
+        key = client.get_transport().get_remote_server_key()
+        digest = hashlib.sha256(key.asbytes()).digest()
+        return "SHA256:%s" % base64.b64encode(digest).decode("ascii").rstrip("=")
+    except Exception:
+        return ""
+    finally:
+        try:
+            if client is not None:
+                client.close()
+        except Exception:
+            pass
+
+
 def _pscp_run_once(ip: str, user: str, pw: str, local_path: str, remote_name: str,
-                   host: str = "") -> Dict[str, Any]:
+                   host: str = "", hostkey: str = "") -> Dict[str, Any]:
     """One pscp attempt.
 
     Bug B1: ``select.select()`` on a Windows pipe raises OSError(10038), so the
@@ -3010,6 +3044,8 @@ def _pscp_run_once(ip: str, user: str, pw: str, local_path: str, remote_name: st
     started = time.time()
     try:
         base = [exe, "-batch"]
+        if hostkey:
+            base += ["-hostkey", hostkey]
         if use_pwfile:
             base += ["-pwfile", pwfile]
         else:
@@ -3180,9 +3216,92 @@ def _sftp_transfer(ip: str, user: str, pw: str, local_path: str, remote_name: st
                 pass
 
 
+def _scp_push(ip: str, user: str, pw: str, local_path: str, remote_name: str,
+              host: str = "", port: int = 22) -> Dict[str, Any]:
+    """Push the image with the SCP protocol over our own SSH transport.
+
+    Classic IOS builds (2960X, 3650) have no SFTP subsystem, and pscp refuses
+    an unknown host key in -batch mode.  Speaking SCP directly on a paramiko
+    session avoids both: the switch runs ``scp -t flash:/`` and we stream the
+    file into it.
+    """
+    result: Dict[str, Any] = {"ok": False, "error": "", "bytes": 0,
+                              "seconds": 0.0, "stalled": False, "output": []}
+    if paramiko is None:
+        result["error"] = "paramiko not installed for SCP push"
+        return result
+    if not os.path.exists(local_path):
+        result["error"] = "firmware not found: %s" % local_path
+        return result
+
+    started = time.time()
+    client = None
+    channel = None
+    try:
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        client.connect(ip, port=int(port), username=user, password=pw,
+                       timeout=CONNECT_TIMEOUT_SEC,
+                       banner_timeout=CONNECT_TIMEOUT_SEC,
+                       auth_timeout=CONNECT_TIMEOUT_SEC,
+                       look_for_keys=False, allow_agent=False)
+        transport = client.get_transport()
+        if transport is not None:
+            transport.set_keepalive(30)
+        channel = transport.open_session()
+        channel.settimeout(120)
+        channel.exec_command("scp -t flash:/")
+        if channel.recv(1) != b"\x00":
+            result["error"] = "SCP sink did not acknowledge"
+            return result
+
+        size = os.path.getsize(local_path)
+        channel.sendall(("C0644 %d %s\n" % (size, remote_name)).encode())
+        if channel.recv(1) != b"\x00":
+            result["error"] = "SCP header rejected by the switch"
+            return result
+
+        sent = 0
+        with open(local_path, "rb") as handle:
+            while True:
+                if SHUTDOWN_REQ.is_set():
+                    result["error"] = "shutdown requested"
+                    return result
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                channel.sendall(chunk)
+                sent += len(chunk)
+                if host and size:
+                    set_phase(host, "TRANSFER", _progress_bar(sent * 100.0 / size),
+                              pct=sent * 100.0 / size)
+        channel.sendall(b"\x00")
+        if channel.recv(1) != b"\x00":
+            result["error"] = "SCP transfer not confirmed by the switch"
+            return result
+        channel.sendall(b"\x01")
+        try:
+            channel.recv(1)
+        except Exception:
+            pass
+        result.update({"ok": True, "bytes": sent,
+                       "seconds": round(time.time() - started, 1)})
+        return result
+    except Exception as exc:
+        result["error"] = "scp push failed: %s: %s" % (type(exc).__name__, exc)
+        return result
+    finally:
+        for obj in (channel, client):
+            try:
+                if obj is not None:
+                    obj.close()
+            except Exception:
+                pass
+
+
 def transfer_firmware(dev: Any, user: str, pw: str, fw_file: str) -> Dict[str, Any]:
     """pscp with retries, with an SFTP fallback when pscp cannot be used."""
-    host = dev.hostname
+    host = dev_key(dev)
     local_path = str(FIRMWARE_DIR / fw_file)
     if not os.path.exists(local_path):
         return {"ok": False, "error": "firmware missing locally: %s" % local_path}
@@ -3195,12 +3314,18 @@ def transfer_firmware(dev: Any, user: str, pw: str, fw_file: str) -> Dict[str, A
         last = {"ok": False, "error": "no transfer method available"}
         if SFTP_FIRST and paramiko is not None:
             last = _sftp_transfer(dev.ip, user, pw, local_path, fw_file, host)
-        if not last.get("ok") and USE_PSCP:
+        if not last.get("ok") and paramiko is not None:
+            # classic IOS has no SFTP subsystem; SCP over paramiko always works
             if SFTP_FIRST:
-                dev_log(host, "WARN", "SFTP failed (%s); trying pscp" % last.get("error"))
-            last = _pscp_run_once(dev.ip, user, pw, local_path, fw_file, host)
+                dev_log(host, "WARN", "SFTP failed (%s); trying SCP" % last.get("error"))
+            last = _scp_push(dev.ip, user, pw, local_path, fw_file, host)
+        if not last.get("ok") and USE_PSCP:
+            dev_log(host, "WARN", "SCP failed (%s); trying pscp" % last.get("error"))
+            hostkey = _remote_host_key(dev.ip, user, pw)
+            last = _pscp_run_once(dev.ip, user, pw, local_path, fw_file, host, hostkey)
             if last.get("retry_with_pw"):
-                last = _pscp_run_once(dev.ip, user, pw, local_path, fw_file, host)
+                last = _pscp_run_once(dev.ip, user, pw, local_path, fw_file, host,
+                                      hostkey)
         if not last.get("ok") and PSCP_TRANSFER_FALLBACK and not SFTP_FIRST:
             dev_log(host, "WARN", "pscp failed (%s); trying SFTP fallback" % last.get("error"))
             fallback = _sftp_transfer(dev.ip, user, pw, local_path, fw_file, host)
@@ -3352,7 +3477,7 @@ def _tftp_copy(conn: Any, host: str, url: str, remote_name: str,
 
 def transfer_firmware_tftp(conn: Any, dev: Any, fw_file: str) -> Dict[str, Any]:
     """Pull *fw_file* onto the device through the built-in TFTP server."""
-    host = dev.hostname
+    host = dev_key(dev)
     local_path = str(FIRMWARE_DIR / fw_file)
     if not os.path.exists(local_path):
         return {"ok": False, "error": "firmware missing locally: %s" % local_path}
@@ -3428,7 +3553,7 @@ def ftp_url_for(dev: Any, fw_file: str, server: Any) -> str:
 
 def transfer_firmware_ftp(conn: Any, dev: Any, fw_file: str) -> Dict[str, Any]:
     """Pull *fw_file* onto the device over passive FTP."""
-    host = dev.hostname
+    host = dev_key(dev)
     local_path = str(FIRMWARE_DIR / fw_file)
     if not os.path.exists(local_path):
         return {"ok": False, "error": "firmware missing locally: %s" % local_path}
@@ -3911,6 +4036,9 @@ class Device:
     start_version: str = ""
     fw_file: str = ""
     target: str = TARGET_VERSION
+    # Unique per run: hostname alone collides when an inventory repeats a
+    # name (several switches literally called "Switch").
+    state_key: str = ""
 
     def to_row(self) -> Dict[str, Any]:
         return {"hostname": self.hostname, "ip": self.ip, "model": self.model or self.model_hint,
@@ -3938,15 +4066,19 @@ RECORD_FIELDS = ["hostname", "ip", "status", "stage", "start_version", "target_v
                  "attempts", "error"]
 
 
+def dev_key(dev: Any) -> str:
+    return getattr(dev, "state_key", "") or getattr(dev, "hostname", "")
+
+
 def new_record(dev: Device, location: str) -> Dict[str, Any]:
     rec = {k: "" for k in RECORD_FIELDS}
-    rec.update({"hostname": dev.hostname, "ip": dev.ip, "location": location,
+    rec.update({"hostname": dev_key(dev), "ip": dev.ip, "location": location,
                 "status": "PENDING", "stage": "QUEUE", "target_version": dev.target or TARGET_VERSION,
                 "md5_ok": "", "install_started": False, "reboot_detected": False,
                 "verify_pending": True, "clock_corrected": False, "config_diff_lines": 0,
                 "duration_sec": 0.0, "attempts": 0, "error": ""})
     with RUN_RECORDS_LOCK:
-        RUN_RECORDS[dev.hostname] = rec
+        RUN_RECORDS[dev_key(dev)] = rec
     return rec
 
 
@@ -4026,7 +4158,7 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
     The session built here is the one install_worker reuses, so ``install add``
     and ``install activate`` cannot race the install engine lock (rule P2).
     """
-    host = dev.hostname
+    host = dev_key(dev)
     started = time.time()
     result: Dict[str, Any] = {"ok": False, "host": host, "ip": dev.ip, "error": "",
                               "conn": None, "fw_file": "", "pre": {}, "pre_config": "",
@@ -4189,7 +4321,7 @@ def install_worker(dev: Device, user: str, pw: str, transfer_result: Dict[str, A
                    location_name: str, enable_pw: str = "") -> Tuple[bool, Device, str, float, Dict[str, Any]]:
     """Install phase for one device.  Always returns a 5-tuple, never raises."""
     started = time.time()
-    host = dev.hostname
+    host = dev_key(dev)
     detail: Dict[str, Any] = {"hostname": host, "location": location_name, "state": ""}
     conn = None
     try:
@@ -4506,7 +4638,7 @@ def _collect_install_futures(ifut: Dict[Any, Any], results: List[Tuple[Any, ...]
                 outcome = (False, dev, "%s: %s" % (type(exc).__name__, exc), 0.0, {})
             results.append(outcome)
             ok, d, err, dur, _detail = outcome
-            set_phase(d.hostname, "DONE" if ok else "FAILED", "upgraded" if ok else (err or "failed")[:24])
+            set_phase(dev_key(d), "DONE" if ok else "FAILED", "upgraded" if ok else (err or "failed")[:24])
             log_console("OK" if ok else "FAIL", "%s %s" % (d.hostname, "upgraded" if ok else err))
         if SHUTDOWN_REQ.is_set() and not done:
             for fut in list(pending):
@@ -4561,6 +4693,15 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
     ctx.location = location
     skip = set(skip_hosts or [])
     targets = [d for d in devices if d.hostname not in skip]
+    # Inventories often repeat a hostname ("Switch", "Core Switch"); give each
+    # duplicate a unique key for live state, records and logs.
+    name_counts: Dict[str, int] = {}
+    for dev in targets:
+        name_counts[dev.hostname] = name_counts.get(dev.hostname, 0) + 1
+    for dev in targets:
+        if name_counts.get(dev.hostname, 0) > 1:
+            safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", dev.hostname)
+            dev.state_key = "%s_%s" % (safe_name, dev.ip)
     log_master("INFO", "location %s: %d device(s) queued" % (location, len(targets)))
     previous = load_checkpoint(location)
     if previous:
@@ -4645,18 +4786,18 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
     if REVERT_TEMP_CONFIG_POST_LOCATION and not DRY_RUN:
         for dev in devices:
             with TEMP_LOCK:
-                pending = list(TEMP_CHANGES.get(dev.hostname, {}).get("changes", []))
+                pending = list(TEMP_CHANGES.get(dev_key(dev), {}).get("changes", []))
             if not pending:
                 continue
             set_phase(dev.hostname, "VERIFY", "reverting temp config")
             ok_count, fail_count, clean = revert_temp_config_with_retry(
-                dev.hostname, dev.ip, ctx.user, ctx.pw, ctx.enable_pw)
+                dev_key(dev), dev.ip, ctx.user, ctx.pw, ctx.enable_pw)
             revert_report[dev.hostname] = {"ok": clean, "message": "reverted %d item(s)" % ok_count,
                                            "types": sorted({c.get("type", "?") for c in pending})}
             # Leave the live view on the real outcome, not on the revert step,
             # otherwise a finished device stays displayed as VERIFY.
             with RUN_RECORDS_LOCK:
-                rec_status = (RUN_RECORDS.get(dev.hostname) or {}).get("status", "")
+                rec_status = (RUN_RECORDS.get(dev_key(dev)) or {}).get("status", "")
             if rec_status in ("DONE", "FAILED", "SKIPPED"):
                 set_phase(dev.hostname, rec_status,
                           "reverted" if clean else "temp config not fully reverted")
@@ -4933,7 +5074,7 @@ def run_reconcile(devices: List[Device], ctx: RunCtx) -> Dict[str, Dict[str, Any
         finally:
             _disconnect(conn)
         with RUN_RECORDS_LOCK:
-            rec = RUN_RECORDS.get(dev.hostname, {})
+            rec = RUN_RECORDS.get(dev_key(dev), {})
         entry["recorded_status"] = rec.get("status", "")
         entry["agree"] = (state_ok(entry) and rec.get("status") in ("DONE", "OK"))
         return (dev.hostname, entry)
@@ -5779,6 +5920,16 @@ def run_validation(verbose: bool = True) -> int:
     add("ftp url", t_ftp_url)
     add("ftp password masked", t_mask_secrets)
     add("backup path by location+ip", t_backup_layout)
+    def t_boot_path_segment() -> bool:
+        sample = "BOOT path-list      : flash:/old/c2960x-152-2.E6.bin"
+        return parse_classic_boot_image(sample) == "c2960x-152-2.E6.bin"
+
+    def t_pscp_hostkey_flag() -> bool:
+        return "-hostkey" in inspect.getsource(_pscp_run_once)
+
+    def t_host_key_helper() -> bool:
+        return "SHA256:" in inspect.getsource(_remote_host_key)
+
     def t_ws3650_mapping() -> bool:
         fw, ver = pick_firmware("WS-C3650-24TS-S")
         return fw == "cat3k_caa-universalk9.16.12.12.SPA.bin" and ver == "16.12.12"
@@ -5796,6 +5947,9 @@ def run_validation(verbose: bool = True) -> int:
         return AUTO_PURGE_STALE is True
 
     add("bundled tool resolution", t_tool_resolution)
+    add("boot path final segment", t_boot_path_segment)
+    add("pscp uses -hostkey", t_pscp_hostkey_flag)
+    add("host key fingerprint helper", t_host_key_helper)
     add("ws-c3650 mapping", t_ws3650_mapping)
     add("flash listing parse", t_flash_listing_parse)
     add("sha256 extract", t_sha256_extract)

@@ -1090,6 +1090,55 @@ def check_ws3650_catalogue() -> str:
     return True
 
 
+def check_scp_push_client() -> str:
+    """Our own SCP client must deliver a file to an SCP sink."""
+    from scp_server import ScpCollectServer
+    root = TMP / "scp_sink"
+    root.mkdir(exist_ok=True)
+    server = ScpCollectServer(str(root), "pusher", "pushpass",
+                              host="127.0.0.1", port=2033)
+    server.start()
+    try:
+        source = TMP / "firmware" / FW_NAME
+        result = orch._scp_push("127.0.0.1", "pusher", "pushpass",
+                                str(source), FW_NAME, port=2033)
+    finally:
+        server.stop()
+    if not result.get("ok"):
+        return result.get("error", "scp push failed")
+    received = root / FW_NAME
+    if not received.is_file() or received.read_bytes() != FW_BYTES:
+        return "received file differs from the source"
+    return True
+
+
+def check_duplicate_hostnames() -> str:
+    """Two switches called 'Switch' must stay two distinct rows."""
+    (TMP / "locations" / "Dup.txt").write_text(
+        "Switch=192.0.2.81\nSwitch=192.0.2.82\n", encoding="utf-8")
+    REG["192.0.2.81"] = Sim("Switch", "192.0.2.81")
+    REG["192.0.2.82"] = Sim("Switch", "192.0.2.82")
+    orch.transfer_firmware = fake_transfer_scp
+    code, d = jpost("/api/run", {"locations": ["Dup"], "method": "scp",
+                                 "dry_run": False, "verify_hash": True})
+    if code != 200:
+        return d.get("error", "run failed to start")
+    if not wait_run():
+        return "duplicate-name run did not finish"
+    state = jget("/api/state")
+    hosts = {row["hostname"] for row in state.get("rows", [])}
+    expected = {"Switch_192.0.2.81", "Switch_192.0.2.82"}
+    if not expected.issubset(hosts):
+        return "state keys %s" % sorted(h for h in hosts if h.startswith("Switch"))
+    records = [r for r in state.get("records", []) if r["hostname"] in expected]
+    if len(records) != 2:
+        return "%d record(s) for two devices" % len(records)
+    bad = [(r["hostname"], r["status"]) for r in records if r["status"] != "DONE"]
+    if bad:
+        return "not done: %s" % bad
+    return True
+
+
 def check_device_selection() -> str:
     """A run with an explicit device list must touch only those switches."""
     (TMP / "locations" / "Pick.txt").write_text(
@@ -1298,6 +1347,8 @@ check("auto-purge stale image on low space", check_auto_purge)
 check("add a device to a location file", check_add_device)
 check("live pre-check: image, space, commands", check_live_preflight)
 check("rollback preview and flash cleanup", check_rollback_and_clean)
+check("scp push client delivers a file", check_scp_push_client)
+check("duplicate hostnames stay separate", check_duplicate_hostnames)
 check("summary and live device state", check_summary)
 check("config backup diff and restore", check_config_tools)
 check("activity log stream", check_logs)
