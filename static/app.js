@@ -1118,19 +1118,24 @@ function uploadInventory(file) {
     let d = {};
     try { d = JSON.parse(xhr.responseText || "{}"); } catch (e) { d = {}; }
     if (xhr.status !== 200 || !d.ok) {
-      toast("Import failed: " + (d.error || xhr.status), "bad");
+      toast("Import failed (HTTP " + xhr.status + "): " +
+            (d.error || xhr.statusText || "no detail"), "bad");
       return;
     }
     showImportPreview(d);
   };
-  xhr.onerror = () => toast("Import failed", "bad");
+  xhr.onerror = () => toast("Import failed - the console did not answer; is it still running?", "bad");
   xhr.send(file);
 }
 
 function showImportPreview(d) {
   const locations = d.locations || [];
   if (!locations.length) {
-    openModal("Import", '<div class="pf-bad">No hostname/IP table found in this workbook.</div>');
+    openModal("Import",
+      '<div class="pf-bad">No device table found in this workbook.</div>' +
+      '<div class="hint">A sheet needs a header row with a device-name column ' +
+      '(&quot;Hostname&quot;, &quot;Device Name&quot;, &quot;Host&quot;, &quot;Switch Name&quot;) ' +
+      'and an IP column (&quot;IP Address&quot;, &quot;IP&quot;, &quot;Management IP&quot;).</div>');
     return;
   }
   const rows = locations.map(l => `<div class="pf-row"><b>${esc(l.name)}</b>` +

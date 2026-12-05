@@ -718,31 +718,56 @@ def device_log(host: str, lines: int = 200) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 #  Inventory import (xlsx)
 # ---------------------------------------------------------------------------
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+_HOST_WORDS = re.compile(r"\b(host|hostname|device|node|switch)\b")
+_LOC_WORDS = re.compile(r"\b(location|site|branch|building|campus)\b")
+_IP_WORDS = re.compile(r"\bip\b")
+
+
+def _classify_header(text: str) -> str:
+    """Map a spreadsheet heading onto location / hostname / ip."""
+    value = (text or "").strip().lower()
+    if not value:
+        return ""
+    if _LOC_WORDS.search(value):
+        return "location"
+    if _IP_WORDS.search(value) or "ip addr" in value:
+        return "ip"
+    if _HOST_WORDS.search(value) or "device name" in value or "host name" in value:
+        return "hostname"
+    return ""
+
+
+def _header_columns(texts: List[str]) -> Dict[str, int]:
+    cols: Dict[str, int] = {}
+    for position, text in enumerate(texts):
+        kind = _classify_header(text)
+        if kind and kind not in cols:
+            cols[kind] = position
+    return cols
+
+
 def _tables_in(rows: List[Tuple[Any, ...]]) -> List[Tuple[Dict[str, int], List[Tuple[Any, ...]]]]:
-    """Find every header row and the body under it."""
+    """Find every header row and the body under it.
+
+    A header needs a device-name style column and an IP style column.  Real
+    workbooks use "Device Name", "Host", "Switch Name" and similar, not only
+    the word "Hostname".
+    """
     tables = []
     index = 0
     while index < len(rows):
         texts = [str(c).strip().lower() if c is not None else "" for c in rows[index]]
-        is_header = (any("hostname" in t or "host name" in t for t in texts)
-                     and any(t.startswith("ip") for t in texts))
-        if not is_header:
+        cols = _header_columns(texts)
+        if "hostname" not in cols or "ip" not in cols:
             index += 1
             continue
-        cols: Dict[str, int] = {}
-        for position, text in enumerate(texts):
-            if "location" in text:
-                cols["location"] = position
-            elif "hostname" in text or "host name" in text:
-                cols["hostname"] = position
-            elif text.startswith("ip") or "ip address" in text:
-                cols["ip"] = position
         body_start = index + 1
         cursor = body_start
         while cursor < len(rows):
             nxt = [str(c).strip().lower() if c is not None else "" for c in rows[cursor]]
-            if (any("hostname" in t or "host name" in t for t in nxt)
-                    and any(t.startswith("ip") for t in nxt)):
+            nxt_cols = _header_columns(nxt)
+            if "hostname" in nxt_cols and "ip" in nxt_cols:
                 break
             cursor += 1
         tables.append((cols, rows[body_start:cursor]))
@@ -771,9 +796,14 @@ def parse_inventory(path: Path) -> Tuple[Dict[str, List[Tuple[str, str]]], int]:
                         continue
                     host = str(host or "").strip()
                     ip = str(ip or "").strip()
-                    if not host or not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+                    if not _IPV4_RE.match(ip) and _IPV4_RE.match(host):
+                        # some sheets put the address in the "Host" column
+                        ip = host
+                    if not _IPV4_RE.match(ip):
                         skipped += 1
                         continue
+                    if not host or _IPV4_RE.match(host):
+                        host = ip
                     loc = row[cols["location"]] if "location" in cols else ws.title
                     loc = str(loc or ws.title).strip() or ws.title
                     found.setdefault(loc, []).append((host, ip))
@@ -811,8 +841,10 @@ def read_inventory_upload(name: str, stream: Any, length: int) -> Dict[str, Any]
             pass
     locations = [{"name": loc, "devices": [{"hostname": h, "ip": i} for h, i in devs]}
                  for loc, devs in sorted(found.items())]
-    return {"locations": locations, "skipped": skipped,
-            "total": sum(len(l["devices"]) for l in locations)}
+    total = sum(len(item["devices"]) for item in locations)
+    add_event("INFO", "inventory read: %d location(s), %d device(s), %d row(s) skipped"
+              % (len(locations), total, skipped))
+    return {"locations": locations, "skipped": skipped, "total": total}
 
 
 def apply_inventory(payload: Dict[str, Any]) -> Dict[str, Any]:
