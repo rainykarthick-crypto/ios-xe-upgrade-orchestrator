@@ -171,6 +171,7 @@ def base_path() -> Path:
 def apply_base() -> None:
     orch.update_paths(base_path())
     orch._ensure_dirs()
+    normalise_firmware_dir()
 
 
 def devices_from_payload(payload: Dict[str, Any]) -> List[Any]:
@@ -256,6 +257,43 @@ def human_bytes(n: int) -> str:
     return "%d B" % n
 
 
+def normalise_image_name(name: str) -> str:
+    """'c2960x-...E14 .bin' -> 'c2960x-...E14.bin'.
+
+    Windows lets a filename carry a space before the extension, which then
+    never matches the catalogue.  Trim it on upload and on existing files.
+    """
+    cleaned = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    cleaned = re.sub(r"\s+(?=\.bin$)", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
+def normalise_firmware_dir() -> List[str]:
+    root = base_path() / "firmware"
+    renamed: List[str] = []
+    if not root.exists():
+        return renamed
+    for path in list(root.glob("*")):
+        if not path.is_file():
+            continue
+        fixed = normalise_image_name(path.name)
+        if not fixed or fixed == path.name:
+            continue
+        target = root / fixed
+        if target.exists():
+            continue
+        try:
+            path.rename(target)
+            renamed.append(fixed)
+        except OSError:
+            continue
+    if renamed:
+        add_event("WARN", "renamed firmware file(s): " + ", ".join(renamed))
+        orch.refresh_firmware_sizes()
+    return renamed
+
+
 def firmware_rows() -> List[Dict[str, Any]]:
     root = base_path() / "firmware"
     rows: List[Dict[str, Any]] = []
@@ -277,7 +315,7 @@ def firmware_rows() -> List[Dict[str, Any]]:
 
 def save_upload(name: str, stream: Any, length: int) -> Dict[str, Any]:
     """Stream one firmware image from the browser into <base>/firmware."""
-    safe = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    safe = normalise_image_name(name)
     if not safe.lower().endswith(".bin"):
         raise ApiError(400, "the image must be a .bin file")
     if length <= 0:

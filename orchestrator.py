@@ -204,6 +204,8 @@ DEFAULT_LOCATIONS: List[str] = []
 # ---------------------------------------------------------------------------
 MODEL_FIRMWARE_MAP: Tuple[Tuple[str, str, str], ...] = (
     ("WS-C2960X", "c2960x-universalk9-mz.152-7.E14.bin", CLASSIC_TARGET_VERSION),
+    ("WS-C3650", "cat3k_caa-universalk9.16.12.12.SPA.bin", "16.12.12"),
+    ("WS-C3850", "cat3k_caa-universalk9.16.12.12.SPA.bin", "16.12.12"),
     ("C9200CX", "cat9k_lite_iosxe.17.18.04.SPA.bin", "17.18.04"),
     ("C9200L", "cat9k_lite_iosxe.17.18.04.SPA.bin", "17.18.04"),
     ("C9200", "cat9k_lite_iosxe.17.18.04.SPA.bin", "17.18.04"),
@@ -213,6 +215,8 @@ MODEL_FIRMWARE_MAP: Tuple[Tuple[str, str, str], ...] = (
 
 MODEL_FAMILY_MAP: Dict[str, Tuple[str, Optional[str]]] = {
     "WS-C2960X": ("classic", ".152-7.E14"),
+    "WS-C3650": ("full", None),
+    "WS-C3850": ("full", None),
     "C9200CX": ("lite", "_lite_"),
     "C9200L": ("lite", "_lite_"),
     "C9200": ("lite", "_lite_"),
@@ -5775,6 +5779,10 @@ def run_validation(verbose: bool = True) -> int:
     add("ftp url", t_ftp_url)
     add("ftp password masked", t_mask_secrets)
     add("backup path by location+ip", t_backup_layout)
+    def t_ws3650_mapping() -> bool:
+        fw, ver = pick_firmware("WS-C3650-24TS-S")
+        return fw == "cat3k_caa-universalk9.16.12.12.SPA.bin" and ver == "16.12.12"
+
     def t_flash_listing_parse() -> bool:
         sample = "  12  -rw-  40000000  Nov 29 2026 10:00:00  old.bin"
         images = parse_flash_images(sample)
@@ -5788,6 +5796,7 @@ def run_validation(verbose: bool = True) -> int:
         return AUTO_PURGE_STALE is True
 
     add("bundled tool resolution", t_tool_resolution)
+    add("ws-c3650 mapping", t_ws3650_mapping)
     add("flash listing parse", t_flash_listing_parse)
     add("sha256 extract", t_sha256_extract)
     add("auto purge enabled", t_auto_purge_enabled)

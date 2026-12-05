@@ -26,8 +26,11 @@ const state = {
   selected: new Set(),   // chosen locations survive a checklist re-render
   counters: { busy: 0, pull: 0, scp: 0 },
   pendingDevice: null,   // set by the Fleet "Upgrade" button
+  pickedDevices: new Map(),  // key -> {hostname, ip, location}; survives re-render
   fleetTimer: null,
 };
+
+function devKey(host, ip) { return String(host) + "|" + String(ip); }
 
 /* ------------------------------------------------------------------ */
 /*  plumbing                                                           */
@@ -131,8 +134,8 @@ function loadRoute(page) {
         const box = [...document.querySelectorAll("#dev-list input.dev-pick")]
           .find(input => input.dataset.host === target.hostname);
         if (box) {
-          box.checked = true;
-          updateDevCount();
+          state.pickedDevices.set(devKey(target.hostname, target.ip), target);
+          syncPickerChecks();
         } else {
           $("#add-host").value = target.hostname;
           $("#add-ip").value = target.ip;
@@ -389,9 +392,14 @@ function selectedLocations() {
 }
 
 function pickedDevices() {
-  return $$("#dev-list input.dev-pick:checked").map(box => ({
-    hostname: box.dataset.host, ip: box.dataset.ip, location: box.dataset.loc,
-  }));
+  return Array.from(state.pickedDevices.values());
+}
+
+function syncPickerChecks() {
+  $$("#dev-list input.dev-pick").forEach(box => {
+    box.checked = state.pickedDevices.has(devKey(box.dataset.host, box.dataset.ip));
+  });
+  updateDevCount();
 }
 
 function updateDevCount() {
@@ -418,9 +426,11 @@ async function loadDevicePicker() {
     }
     box.innerHTML = devices.map(dev =>
       `<label><input type="checkbox" class="dev-pick" data-host="${esc(dev.hostname)}" ` +
-      `data-ip="${esc(dev.ip)}" data-loc="${esc(location)}"> ${esc(dev.hostname)} ` +
+      `data-ip="${esc(dev.ip)}" data-loc="${esc(location)}"` +
+      `${state.pickedDevices.has(devKey(dev.hostname, dev.ip)) ? " checked" : ""}> ` +
+      `${esc(dev.hostname)} ` +
       `<span class="muted mono">${esc(dev.ip)}</span></label>`).join("");
-    updateDevCount();
+    syncPickerChecks();
     filterDevPicker();
   } catch (err) {
     box.innerHTML = `<span class="empty">${esc(err.message)}</span>`;
@@ -535,12 +545,17 @@ function renderDevices(rows) {
 
 async function startRun() {
   const picked = pickedDevices();
-  const locations = picked.length ? [] : selectedLocations();
+  const tickedLocations = selectedLocations();
+  const locations = picked.length ? [] : tickedLocations;
   const hosts = picked.length ? [] :
     $("#upgrade-hosts").value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
   if (!picked.length && !locations.length && !hosts.length) {
     toast("Pick specific devices, a location, or add a host", "warn");
     return;
+  }
+  if (picked.length && tickedLocations.length) {
+    toast("Upgrading the " + picked.length + " selected device(s); the ticked " +
+          "location(s) are ignored", "warn");
   }
   const btn = $("#run-start");
   btn.disabled = true;
@@ -1672,14 +1687,31 @@ function wire() {
   $("#dev-location").addEventListener("change", loadDevicePicker);
   $("#dev-load").addEventListener("click", loadDevicePicker);
   $("#dev-all").addEventListener("click", () => {
-    $$("#dev-list input.dev-pick").forEach(box => { box.checked = true; });
-    updateDevCount();
+    $$("#dev-list input.dev-pick").forEach(box => {
+      state.pickedDevices.set(devKey(box.dataset.host, box.dataset.ip), {
+        hostname: box.dataset.host, ip: box.dataset.ip, location: box.dataset.loc,
+      });
+    });
+    syncPickerChecks();
   });
   $("#dev-none").addEventListener("click", () => {
-    $$("#dev-list input.dev-pick").forEach(box => { box.checked = false; });
+    state.pickedDevices.clear();
+    syncPickerChecks();
+  });
+  $("#dev-list").addEventListener("change", ev => {
+    const box = ev.target.closest("input.dev-pick");
+    if (box) {
+      const key = devKey(box.dataset.host, box.dataset.ip);
+      if (box.checked) {
+        state.pickedDevices.set(key, {
+          hostname: box.dataset.host, ip: box.dataset.ip, location: box.dataset.loc,
+        });
+      } else {
+        state.pickedDevices.delete(key);
+      }
+    }
     updateDevCount();
   });
-  $("#dev-list").addEventListener("change", updateDevCount);
   $("#add-device").addEventListener("click", addAdhocDevice);
 
   $("#upgrade-locations").addEventListener("change", ev => {

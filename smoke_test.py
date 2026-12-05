@@ -31,6 +31,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -1063,6 +1064,32 @@ def check_auto_purge() -> str:
     return True
 
 
+def check_firmware_name_normalised() -> str:
+    payload = b"x" * 4096
+    name = urllib.parse.quote("bad name .bin")
+    req = urllib.request.Request(BASE_URL + "/api/firmware/upload?name=" + name,
+                                 data=payload, method="POST",
+                                 headers={"Content-Type": "application/octet-stream"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        d = json.loads(resp.read().decode())
+    if d.get("name") != "bad name.bin":
+        return "stored as %r" % d.get("name")
+    if not (TMP / "firmware" / "bad name.bin").is_file():
+        return "file not on disk under the fixed name"
+    http("DELETE", "/api/firmware/" + urllib.parse.quote("bad name.bin"))
+    return True
+
+
+def check_ws3650_catalogue() -> str:
+    d = jget("/api/models")
+    row = next((m for m in d.get("models", []) if m["prefix"] == "WS-C3650"), None)
+    if row is None:
+        return "WS-C3650 missing from the catalogue"
+    if row["version"] != "16.12.12":
+        return "target %r" % row["version"]
+    return True
+
+
 def check_device_selection() -> str:
     """A run with an explicit device list must touch only those switches."""
     (TMP / "locations" / "Pick.txt").write_text(
@@ -1244,6 +1271,8 @@ check("built-in catalogue includes 2960X", check_models_builtin)
 check("settings: base + method + credentials", check_settings)
 check("transfer agents are configurable", check_agent_settings)
 check("firmware upload -> list -> delete", check_firmware_upload)
+check("firmware filename normalised", check_firmware_name_normalised)
+check("ws-c3650 in catalogue", check_ws3650_catalogue)
 check("locations: list and detail", check_locations)
 check("model add -> list -> delete", check_model_crud)
 check("orchestrator self-tests via API", check_validate)
