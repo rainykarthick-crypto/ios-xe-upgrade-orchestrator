@@ -876,7 +876,8 @@ async function runSelfTest() {
   $("#diag-result").textContent = "running…";
   try {
     const d = await api("/api/validate", { body: {} });
-    $("#diag-result").textContent = d.passed + "/" + d.total + " passed";
+    $("#diag-result").textContent = d.passed + "/" + d.total + " passed" +
+      (d.skipped ? " · " + d.skipped + " skipped" : "");
     $("#diag-output").textContent = (d.output || []).join("\n");
     toast("Self-tests: " + d.passed + "/" + d.total, d.ok ? "ok" : "bad");
   } catch (err) {

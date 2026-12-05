@@ -113,6 +113,7 @@ class Sim:
         self.versions = {OLD_NAME: version}
         self.files = {OLD_NAME: 290000}
         self.md5 = {}
+        self.sha256 = {}
         self.free = 39_845_888
         self.up = True
         self.reload_at = 0.0
@@ -176,6 +177,17 @@ class Sim:
                 for index, (name, size) in enumerate(self.files.items()))
             return ("Directory of flash:/\n\n%s\n\n128000000 bytes total "
                     "(%d bytes free)\n" % (listing, self.free))
+        if low.startswith("verify /sha256"):
+            name = c.split("flash:", 1)[1].strip()
+            digest = self.sha256.get(name)
+            if not digest:
+                source = os.path.join(str(orch.FIRMWARE_DIR), name)
+                if os.path.isfile(source):
+                    with open(source, "rb") as handle:
+                        digest = hashlib.sha256(handle.read()).hexdigest()
+            if not digest:
+                return "%%Error opening flash:/%s\n" % name
+            return "Done!\n = %s\n" % digest
         if low.startswith("verify /md5"):
             name = c.split("flash:", 1)[1].strip()
             digest = self.md5.get(name)
@@ -219,6 +231,7 @@ class Sim:
             data = tftp_get(host, port, fname)
             self.files[dest] = len(data)
             self.md5[dest] = hashlib.md5(data).hexdigest()
+            self.sha256[dest] = hashlib.sha256(data).hexdigest()
             self.versions[dest] = orch.CLASSIC_TARGET_VERSION
             return ("Accessing tftp://%s/%s...\nLoading %s from %s: !!!\n[OK]\n\n"
                     "%d bytes copied in 1.0 secs\n" % (hostport, fname, fname, host, len(data)))
@@ -247,12 +260,14 @@ class Sim:
             data = bytes(buf)
             self.files[dest] = len(data)
             self.md5[dest] = hashlib.md5(data).hexdigest()
+            self.sha256[dest] = hashlib.sha256(data).hexdigest()
             self.versions[dest] = orch.CLASSIC_TARGET_VERSION
             return ("Accessing ftp://%s/%s...\n[OK]\n\n%d bytes copied in 1.0 secs\n"
                     % (hostport, fname, len(data)))
         if low.startswith("delete /force flash:"):
             name = c.split("flash:", 1)[1].strip()
-            self.files.pop(name, None)
+            size = self.files.pop(name, 0)
+            self.free += size
             self.md5.pop(name, None)
             self.versions.pop(name, None)
             return "Delete filename [%s]? \nDelete flash:%s? [confirm]" % (name, name)
@@ -350,6 +365,7 @@ def fake_transfer_scp(dev: Any, user: str, pw: str, fw_file: str) -> Dict[str, A
     sim = REG[dev.ip]
     sim.files[fw_file] = len(FW_BYTES)
     sim.md5[fw_file] = FW_MD5
+    sim.sha256[fw_file] = hashlib.sha256(FW_BYTES).hexdigest()
     sim.versions[fw_file] = orch.CLASSIC_TARGET_VERSION
     return {"ok": True, "bytes": len(FW_BYTES), "local_size": len(FW_BYTES), "seconds": 0.2}
 
@@ -998,6 +1014,55 @@ def check_wave_order() -> str:
     return True
 
 
+def check_hash_strength() -> str:
+    log = TMP / "logs" / "SMOKE-SW1.log"
+    if not log.is_file():
+        return "no device log"
+    text = log.read_text(encoding="utf-8", errors="replace").lower()
+    if "sha256 verified" not in text:
+        return "hash verification did not use sha256"
+    return True
+
+
+def check_html_report() -> str:
+    reports = sorted((TMP / "reports").glob("Smoke_*.html"))
+    if not reports:
+        return "no html report written"
+    text = reports[-1].read_text(encoding="utf-8", errors="replace")
+    if "upgrade report" not in text or "SMOKE-SW1" not in text:
+        return "html report content wrong"
+    return True
+
+
+def check_auto_purge() -> str:
+    """A short-on-space switch frees stale images instead of failing."""
+    (TMP / "locations" / "Purge.txt").write_text("PURGE-SW1=192.0.2.71\n",
+                                                 encoding="utf-8")
+    sim = Sim("PURGE-SW1", "192.0.2.71")
+    sim.running_image = "run.bin"
+    sim.boot_image = "run.bin"
+    sim.versions = {"run.bin": "15.2(7)E6"}
+    sim.files = {"run.bin": 10_000_000, "stale.bin": 40_000_000}
+    sim.free = 10_000_000
+    REG["192.0.2.71"] = sim
+    orch.transfer_firmware = fake_transfer_scp
+    code, d = jpost("/api/run", {"locations": ["Purge"], "method": "scp",
+                                 "dry_run": False, "verify_hash": True})
+    if code != 200:
+        return d.get("error", "run failed to start")
+    if not wait_run():
+        return "purge run did not finish"
+    state = jget("/api/state")
+    rec = next((r for r in state["records"] if r["hostname"] == "PURGE-SW1"), None)
+    if rec is None or rec.get("status") != "DONE":
+        return "status %s: %s" % (rec and rec.get("status"), rec and rec.get("error"))
+    if "stale.bin" in sim.files:
+        return "stale image was not purged"
+    if sim.free <= 10_000_000:
+        return "flash space was not recovered"
+    return True
+
+
 def check_device_selection() -> str:
     """A run with an explicit device list must touch only those switches."""
     (TMP / "locations" / "Pick.txt").write_text(
@@ -1193,11 +1258,14 @@ check("pre-flight image compatibility", check_preflight)
 check("inventory import from Excel", check_inventory)
 check("SCP collector receives a file", check_scp_collector)
 check("upgrade run - SCP push", check_run_scp)
+check("sha256 preferred over md5", check_hash_strength)
 check("upgrade run - TFTP pull", check_run_tftp)
 check("upgrade run - FTP pull", check_run_ftp)
 check("run only the selected devices", check_device_selection)
 check("staged order: access before core", check_wave_order)
 check("backups stored by location and IP", check_backup_layout)
+check("html report written", check_html_report)
+check("auto-purge stale image on low space", check_auto_purge)
 check("add a device to a location file", check_add_device)
 check("live pre-check: image, space, commands", check_live_preflight)
 check("rollback preview and flash cleanup", check_rollback_and_clean)

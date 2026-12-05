@@ -32,3 +32,4 @@ venv/
 .env
 config.local.json
 settings.local.json
+*.log

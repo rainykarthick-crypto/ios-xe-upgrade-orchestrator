@@ -534,11 +534,14 @@ def run_self_test() -> Dict[str, Any]:
         return {"ok": False, "passed": 0, "total": 0, "output": str(exc)}
     text = buffer.getvalue()
     passed = text.count("✓")
-    total = passed + text.count("✗")
+    failed = text.count("✗")
+    skipped = text.count("(skipped:")
+    total = passed + failed
     lines = text.strip().splitlines()
     failures = [line for line in lines if "✗" in line]
     summary = [line for line in lines if line.startswith(("Passed:", "failed:"))]
     return {"ok": code == 0, "passed": passed, "total": total,
+            "skipped": skipped,
             "output": (failures + summary)[:12]}
 
 

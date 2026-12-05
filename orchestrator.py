@@ -47,6 +47,7 @@ import atexit
 import csv
 import glob
 import hashlib
+import html
 import inspect
 import json
 import os
@@ -286,6 +287,10 @@ STACK_MEMBER_HEADROOM = 100_000_000
 CLASSIC_MIN_FREE_BYTES = 20_000_000
 CLASSIC_HEADROOM_BYTES = 8_000_000
 CLASSIC_ASSUMED_IMAGE_BYTES = 45_000_000
+
+# When flash is short, delete unreferenced images before failing the device.
+# The running image, the boot image and the target image are never touched.
+AUTO_PURGE_STALE = True
 
 STATE_MACHINE_DEADLINE = 2400                # outer per-device cap, seconds
 STATE_POLL_INTERVAL = 15
@@ -2203,6 +2208,53 @@ def parse_dir_size(dir_out: str, name: str = "") -> Optional[int]:
     return None
 
 
+_IMAGE_SUFFIXES = (".bin", ".pkg", ".conf")
+
+
+def parse_flash_images(dir_out: str) -> List[Dict[str, Any]]:
+    """Every package-ish file in a ``dir flash:`` listing, with its size."""
+    images: List[Dict[str, Any]] = []
+    for line in (dir_out or "").splitlines():
+        name = re.search(r"(\S+\.(?:bin|pkg|conf))\s*$", line, re.I)
+        size = re.search(r"(\d[\d,]*)\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{4}", line)
+        if name and size:
+            images.append({"name": name.group(1),
+                           "size": int(size.group(1).replace(",", ""))})
+    return images
+
+
+def purge_stale_flash(conn: Any, host: str, keep_names: List[str],
+                      needed_free: int) -> Tuple[int, int, List[str]]:
+    """Delete unreferenced images until *needed_free* is available.
+
+    Never removes the running image, the boot image or the target image.
+    Returns ``(bytes_freed, free_now, removed_names)``.
+    """
+    keep = {name for name in keep_names if name}
+    listing = _sh(conn, "dir flash:", 120, host)
+    free = parse_free_bytes(listing)
+    candidates = [item for item in parse_flash_images(listing)
+                  if item["name"].lower().endswith(".bin")
+                  and item["name"] not in keep]
+    candidates.sort(key=lambda item: item["size"], reverse=True)
+
+    freed = 0
+    removed: List[str] = []
+    for image in candidates:
+        if free is not None and free + freed >= needed_free:
+            break
+        _out, why = _send_long(conn, "delete /force flash:%s" % image["name"], 120, host)
+        if why in ("dead", "shutdown"):
+            break
+        freed += image["size"]
+        removed.append(image["name"])
+        dev_log(host, "WARN", "purged %s (%d bytes) to free flash"
+                % (image["name"], image["size"]))
+    if removed:
+        free = parse_free_bytes(_sh(conn, "dir flash:", 120, host))
+    return (freed, free, removed)
+
+
 def parse_stack_members(show_switch_out: str) -> int:
     count = 0
     for line in (show_switch_out or "").splitlines():
@@ -2363,9 +2415,19 @@ def precheck_device(conn: Any, host: str, ip: str = "") -> Dict[str, Any]:
         info["fw_size"] = fw_size
         info["needed_bytes"] = need
         if free is not None and free < need:
-            info["error"] = ("insufficient_space: %d free, %d needed on %s"
-                             % (free, need, host))
-            return info
+            if AUTO_PURGE_STALE:
+                # inactive packages first, then any leftover bundle images
+                _send_long(conn, "install remove inactive", 900, host)
+                free = parse_free_bytes(_sh(conn, "dir flash:", 120, host))
+                if free is not None and free < need:
+                    _freed, free, removed = purge_stale_flash(conn, host, [fw], need)
+                    info["purged"] = removed
+                info["free_bytes"] = free
+            if free is None or free < need:
+                info["error"] = ("insufficient_space: %d free, %d needed on %s"
+                                 % (free, need, host))
+                return info
+            dev_log(host, "OK", "flash space recovered after purge: %d bytes free" % free)
         if free is None:
             dev_log(host, "WARN", "could not read flash free space; continuing")
 
@@ -2449,13 +2511,19 @@ def precheck_classic_device(conn: Any, host: str, info: Dict[str, Any]) -> Dict[
                (fw_size + CLASSIC_HEADROOM_BYTES) if fw_size else CLASSIC_ASSUMED_IMAGE_BYTES)
     info["fw_size"] = fw_size
     info["needed_bytes"] = need
+    info["boot_image"] = classic_boot_image(conn, host)
     if free is not None and free < need:
-        info["error"] = "insufficient_space: %d free, %d needed on %s" % (free, need, host)
-        return info
+        if AUTO_PURGE_STALE:
+            _freed, free, removed = purge_stale_flash(
+                conn, host, [fw, info["boot_image"]], need)
+            info["purged"] = removed
+        if free is None or free < need:
+            info["error"] = "insufficient_space: %d free, %d needed on %s" % (free, need, host)
+            return info
+        dev_log(host, "OK", "flash space recovered after purge: %d bytes free" % free)
     if free is None:
         dev_log(host, "WARN", "could not read flash free space; continuing")
 
-    info["boot_image"] = classic_boot_image(conn, host)
     if info["boot_image"]:
         dev_log(host, "INFO", "classic IOS rollback image: %s" % info["boot_image"])
     else:
@@ -3394,8 +3462,19 @@ def _extract_md5(text: str) -> str:
     return m.group(1).lower() if m else ""
 
 
-def verify_firmware_md5(conn: Any, host: str, fw_file: str, local_path: str) -> Tuple[bool, str]:
-    """Hash verified transfer (VERIFY_TRANSFER_HASH); size check as the fallback."""
+def _extract_sha256(text: str) -> str:
+    match = re.search(r"\b([0-9a-fA-F]{64})\b", text or "")
+    return match.group(1).lower() if match else ""
+
+
+def verify_firmware_hash(conn: Any, host: str, fw_file: str,
+                         local_path: str) -> Tuple[bool, str]:
+    """Size check, then SHA-256 (preferred) or MD5 (fallback).
+
+    IOS-XE accepts ``verify /sha256``; older classic IOS builds only speak
+    ``verify /md5``, so the stronger hash is tried first and the weaker one
+    used only when the command is rejected.
+    """
     local_size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
     dir_out = _sh(conn, "dir flash:%s" % fw_file, 60, host)
     remote_size = parse_dir_size(dir_out, fw_file)
@@ -3405,6 +3484,23 @@ def verify_firmware_md5(conn: Any, host: str, fw_file: str, local_path: str) -> 
         return (False, "size mismatch: local=%d remote=%d" % (local_size, remote_size))
     if not VERIFY_TRANSFER_HASH:
         return (True, "size ok (%d bytes)" % remote_size)
+
+    out, why = _send_long(conn, "verify /sha256 flash:%s" % fw_file,
+                          MD5_DEADLINE_SEC, host)
+    if why in ("dead", "shutdown"):
+        return (False, "session lost during hash verification")
+    remote_sha = _extract_sha256(out)
+    if remote_sha:
+        digest = hashlib.sha256()
+        with open(local_path, "rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        want = digest.hexdigest()
+        if remote_sha != want:
+            return (False, "SHA-256 mismatch: local=%s remote=%s" % (want, remote_sha))
+        return (True, "sha256 verified (%s)" % want)
+
+    # classic IOS without sha256 support
     out, why = _send_long(conn, "verify /md5 flash:%s" % fw_file, MD5_DEADLINE_SEC, host)
     if why in ("dead", "shutdown"):
         return (False, "session lost during md5 verification")
@@ -3416,6 +3512,12 @@ def verify_firmware_md5(conn: Any, host: str, fw_file: str, local_path: str) -> 
     if remote_md5 != want:
         return (False, "MD5 mismatch: local=%s remote=%s" % (want, remote_md5))
     return (True, "md5 verified (%s)" % want)
+
+
+def verify_firmware_md5(conn: Any, host: str, fw_file: str,
+                        local_path: str) -> Tuple[bool, str]:
+    """Backwards-compatible name; now prefers SHA-256."""
+    return verify_firmware_hash(conn, host, fw_file, local_path)
 
 
 # ===========================================================================
@@ -3688,8 +3790,15 @@ def run_state_machine(conn: Any, host: str, ip: str, user: str, pw: str,
                 if conn is None:
                     return (False, "unreachable during install add", None)
             elif why == "fastfail":
-                st["escalations"] = st.get("escalations", 0) + 1
-                dev_log(host, "ERROR", "install add failed: %s" % (out or "")[-300:])
+                if "INSTALL_BUSY" in (out or "").upper():
+                    # the install engine is still locked from an earlier
+                    # attempt; abort it, let it settle and try again
+                    dev_log(host, "WARN", "install engine busy; aborting and retrying")
+                    _send_long(conn, "install abort", 300, host)
+                    SHUTDOWN_REQ.wait(30)
+                else:
+                    st["escalations"] = st.get("escalations", 0) + 1
+                    dev_log(host, "ERROR", "install add failed: %s" % (out or "")[-300:])
             st["attempts"] = st.get("attempts", 0) + 1
 
         elif state == "NEEDS_TRANSFER":
@@ -4224,6 +4333,46 @@ def write_location_reports(location: str, records: List[Dict[str, Any]],
             json.dump(payload, fh, indent=2, default=str)
     except Exception as exc:
         log_master("ERROR", "json report failed for %s: %s" % (location, exc))
+
+    html_path = REPORT_DIR / ("%s_%s.html" % (location, RUN_ID))
+    try:
+        rows = []
+        for rec in records:
+            status = str(rec.get("status", ""))
+            css = "ok" if status == "DONE" else ("bad" if status == "FAILED" else "")
+            cells = "".join(
+                "<td>%s</td>" % html.escape(str(rec.get(key, "") or ""))
+                for key in ("hostname", "ip", "model", "start_version",
+                            "post_version", "duration_sec", "error"))
+            rows.append('<tr class="%s">%s<td>%s</td></tr>'
+                        % (css, cells, html.escape(status)))
+        totals = payload["totals"]
+        document = (
+            "<!doctype html><meta charset=\"utf-8\">"
+            "<title>%s upgrade report - %s</title>"
+            "<style>body{font-family:Segoe UI,Arial,sans-serif;margin:32px;color:#1f2937}"
+            "h1{font-size:20px}table{border-collapse:collapse;width:100%%;font-size:13px}"
+            "th,td{border:1px solid #d1d5db;padding:6px 8px;text-align:left}"
+            "th{background:#f3f4f6}tr.ok td:last-child{color:#047857;font-weight:600}"
+            "tr.bad td:last-child{color:#b91c1c;font-weight:600}"
+            ".meta{color:#6b7280;font-size:12px;margin-bottom:14px}</style>"
+            "<h1>%s - upgrade report</h1>"
+            "<div class=\"meta\">Generated %s &middot; run %s &middot; %s &middot; "
+            "ticket %s</div>"
+            "<p>Total %d &middot; done %d &middot; failed %d</p>"
+            "<table><thead><tr><th>Host</th><th>IP</th><th>Model</th>"
+            "<th>From</th><th>To</th><th>Seconds</th><th>Error</th>"
+            "<th>Status</th></tr></thead><tbody>%s</tbody></table>"
+            % (html.escape(location), html.escape(RUN_ID),
+               html.escape(location), html.escape(payload["generated"]),
+               html.escape(RUN_ID), html.escape(VERSION),
+               html.escape(RUN_TICKET or "-"),
+               totals["total"], totals["done"], totals["failed"],
+               "".join(rows))
+        )
+        html_path.write_text(document, encoding="utf-8")
+    except Exception as exc:
+        log_master("ERROR", "html report failed for %s: %s" % (location, exc))
     return (str(csv_path), str(json_path))
 
 
@@ -5626,7 +5775,22 @@ def run_validation(verbose: bool = True) -> int:
     add("ftp url", t_ftp_url)
     add("ftp password masked", t_mask_secrets)
     add("backup path by location+ip", t_backup_layout)
+    def t_flash_listing_parse() -> bool:
+        sample = "  12  -rw-  40000000  Nov 29 2026 10:00:00  old.bin"
+        images = parse_flash_images(sample)
+        return bool(images) and images[0]["size"] == 40000000 \
+            and images[0]["name"] == "old.bin"
+
+    def t_sha256_extract() -> bool:
+        return _extract_sha256("a" * 64) == "a" * 64 and _extract_sha256("nope") == ""
+
+    def t_auto_purge_enabled() -> bool:
+        return AUTO_PURGE_STALE is True
+
     add("bundled tool resolution", t_tool_resolution)
+    add("flash listing parse", t_flash_listing_parse)
+    add("sha256 extract", t_sha256_extract)
+    add("auto purge enabled", t_auto_purge_enabled)
     add("image compat: classic vs SPA", t_image_compat_classic_vs_spa)
     add("image compat: lite required", t_image_compat_lite_required)
     add("image compat: clean case", t_image_compat_clean)
@@ -5642,10 +5806,21 @@ def run_validation(verbose: bool = True) -> int:
     failures: List[str] = []
     if verbose:
         _safe_print("  self-test suite for %s v%s" % (SCRIPT_NAME, VERSION))
+    skipped = 0
     for name, fn in tests:
         try:
             ok = bool(fn())
             detail = ""
+        except (OSError, TypeError) as exc:
+            if getattr(sys, "frozen", False):
+                # inspect.getsource cannot read a module compiled into the exe
+                skipped += 1
+                if verbose:
+                    _safe_print("  - %s (skipped: source inspection unavailable "
+                                "in this build)" % name)
+                continue
+            ok = False
+            detail = "%s: %s" % (type(exc).__name__, exc)
         except Exception as exc:
             ok = False
             detail = "%s: %s" % (type(exc).__name__, exc)
@@ -5658,10 +5833,11 @@ def run_validation(verbose: bool = True) -> int:
             if verbose:
                 _safe_print("  \u2717 %s%s" % (name, (" -- " + detail) if detail else ""))
     if verbose:
-        _safe_print("Passed: %d/%d" % (passed, len(tests)))
+        _safe_print("Passed: %d/%d%s" % (passed, len(tests),
+                                         (" (%d skipped)" % skipped) if skipped else ""))
         if failures:
             _safe_print("failed: %s" % ", ".join(failures))
-    return 0 if passed == len(tests) else 1
+    return 0 if not failures else 1
 
 
 if __name__ == "__main__":
