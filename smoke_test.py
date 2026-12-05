@@ -150,11 +150,21 @@ class Sim:
                     'System image file is "flash:/%s"\n' % (self.version, self.running_image))
         if low.startswith("show boot"):
             return "BOOT path-list      : flash:/%s\n" % self.boot_image
-        if low.startswith("show lldp neighbors") or low.startswith("show cdp neighbors"):
+        if low.startswith("show lldp neighbors"):
             blocks = []
             for index, name in enumerate(self.neighbors):
-                blocks.append("Local Intf: Gi1/0/%d\nPort id: Gi1/0/%d\nSystem Name: %s\n"
-                              % (index + 1, index + 2, name))
+                peer = next((sim for sim in REG.values()
+                             if sim.hostname == name or sim.hostname == name.split(".")[0]), None)
+                address = "Management Address: %s\n" % peer.ip if peer else ""
+                blocks.append("Local Intf: Gi1/0/%d\nPort id: Gi1/0/%d\nSystem Name: %s\n%s"
+                              % (index + 1, index + 2, name, address))
+            return "\n".join(blocks)
+        if low.startswith("show cdp neighbors"):
+            blocks = []
+            for index, name in enumerate(self.neighbors):
+                blocks.append("Device ID: %s\nInterface: GigabitEthernet1/0/%d, "
+                              "Port ID (outgoing port): GigabitEthernet1/0/%d\n"
+                              % (name, index + 1, index + 2))
             return "\n".join(blocks)
         if low.startswith("show power inline"):
             return "Available:370.0(w)  Used:34.2(w)  Remaining:335.8(w)\n"
@@ -726,6 +736,50 @@ def check_map() -> str:
     edge = d["edges"][0]
     if not edge.get("local_port") or not edge.get("remote_port"):
         return "link ports missing"
+    if edge.get("via") not in ("lldp", "cdp", "both"):
+        return "link source missing: %s" % edge.get("via")
+    links = d.get("links") or []
+    if len(links) != 1:
+        return "managed links %d (CDP/LLDP not merged)" % len(links)
+    link = links[0]
+    if not link.get("a_port") or not link.get("b_port"):
+        return "merged link ports missing"
+    if link.get("via") != "both":
+        return "merged link source %s" % link.get("via")
+    plan = d.get("plan") or {}
+    order = plan.get("order") or []
+    if order[:1] != ["TOPO-ACC-SW1"] or order[-1:] != ["TOPO-CORE-SW"]:
+        return "plan order %s" % order
+    if len(plan.get("waves") or []) != 2:
+        return "plan waves %d" % len(plan.get("waves") or [])
+    if not plan.get("warnings"):
+        return "no single-path warning for the core"
+
+    # LLDP advertises an FQDN while the inventory holds the short name
+    _top_acc.neighbors = ["TOPO-CORE-SW.Bluestarindia"]
+    try:
+        fcode, fq = jpost("/api/map", {"locations": ["Topo"]})
+    finally:
+        _top_acc.neighbors = ["TOPO-CORE-SW"]
+    if fcode != 200:
+        return fq.get("error", "fqdn map failed")
+    if len(fq.get("links") or []) != 1:
+        return "fqdn neighbour not resolved (%d links)" % len(fq.get("links") or [])
+
+    # duplicate hostnames must stay separate nodes, like the run table
+    dcode, dup = jpost("/api/map", {"devices": [
+        {"hostname": "Switch", "ip": "192.0.2.41"},
+        {"hostname": "Switch", "ip": "192.0.2.42"}]})
+    if dcode != 200:
+        return dup.get("error", "duplicate map failed")
+    ids = [node["id"] for node in dup.get("nodes") or []]
+    if len(ids) != 2 or len(set(ids)) != 2:
+        return "duplicate hostnames collapsed: %s" % ids
+    labels = [node.get("label", "") for node in dup.get("nodes") or []]
+    if not all(label.startswith("Switch · ") for label in labels):
+        return "duplicate labels missing: %s" % labels
+    if len(dup.get("links") or []) != 1:
+        return "duplicate hosts not linked: %d" % len(dup.get("links") or [])
     core = nodes["TOPO-CORE-SW"]
     if not core.get("poe") or core["poe"].get("available") != 370.0:
         return "PoE not parsed"
@@ -733,6 +787,32 @@ def check_map() -> str:
         return "MAC count not parsed"
     if core.get("tier") != 2:
         return "tier %s" % core.get("tier")
+    return True
+
+
+def check_topology_rules() -> str:
+    nodes = [
+        {"id": "C", "ip": "10.0.0.1", "tier": 2, "label": "C"},
+        {"id": "D1", "ip": "10.0.0.2", "tier": 1, "label": "D1"},
+        {"id": "D2", "ip": "10.0.0.3", "tier": 1, "label": "D2"},
+        {"id": "A1", "ip": "10.0.0.4", "tier": 0, "label": "A1"},
+    ]
+    links = [
+        {"a": "C", "b": "D1", "a_port": "x", "b_port": "y"},
+        {"a": "C", "b": "D2", "a_port": "x", "b_port": "y"},
+        {"a": "D1", "b": "A1", "a_port": "x", "b_port": "y"},
+        {"a": "D2", "b": "A1", "a_port": "x", "b_port": "y"},
+    ]
+    plan = dash.annotate_topology(nodes, links)
+    if plan["order"][0] != "A1" or plan["order"][-1] != "C":
+        return "order %s" % plan["order"]
+    if not any("one at a time" in text for text in plan["warnings"]):
+        return "redundant pair not flagged"
+    group = (plan.get("redundant") or [{}])[0]
+    if sorted(group.get("switches") or []) != ["D1", "D2"]:
+        return "redundant group %s" % plan.get("redundant")
+    if not plan["warnings"] or "cuts" not in plan["warnings"][0]:
+        return "single-path warning missing"
     return True
 
 
@@ -1331,6 +1411,7 @@ check("fleet scan through peek_device", check_scan)
 check("rollout plan (manual tiers)", check_rollout_plan)
 check("LLDP topology suggestions", check_topology)
 check("topology map collection", check_map)
+check("connection-safe plan rules", check_topology_rules)
 check("compliance view", check_compliance)
 check("pre-flight image compatibility", check_preflight)
 check("inventory import from Excel", check_inventory)

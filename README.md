@@ -24,7 +24,7 @@ created next to the executable on first run.
   added by hand; Fleet has a one-click Upgrade button per row
 
 **Transfers**
-- SCP push (paramiko SFTP first, pscp as fallback)
+- SCP push (paramiko SFTP first, then a built-in SCP client, then pscp)
 - Built-in TFTP server (RFC 1350, read-only)
 - Built-in FTP server (passive mode, read-only)
 - SCP collector that receives images and configs pushed from a switch
@@ -36,7 +36,9 @@ created next to the executable on first run.
 - Read-only scan of model and version
 - Pre-flight image/platform compatibility check
 - Compliance view: on-target percentage and end-of-sale flags
-- Topology map from LLDP/CDP with links, ports, PoE budget and MAC counts
+- Topology map built from **both** LLDP and CDP, drawing managed switches only
+- Connection-safe upgrade plan: access leaves first, distribution next, core
+  last, with a warning for every switch that is the only path to others
 
 **Change control**
 - Rollout order: access switches first, distribution, core last
@@ -46,6 +48,21 @@ created next to the executable on first run.
 - Config snapshots before and after each upgrade, stored as
   `backups/<location>/<ip>/<host>_<run>_pre|post.cfg`
 - CSV/JSON reports, rollback procedure per run
+
+### Topology map and upgrade plan
+
+Collect reads `show lldp neighbors detail` and `show cdp neighbors detail`
+from every switch and merges the two, so a link only one protocol reports
+still appears. Neighbour names are matched to the inventory by hostname,
+short name and management IP, so an LLDP FQDN (`SW1.example.com`) resolves
+to the inventory entry `SW1`.
+
+The map draws switches only; access points and PCs are counted on the
+switch they hang from (`+6 edge`). Hops are counted from the core. The plan
+lists waves from the deepest leaf upward, because a reloading switch stops
+forwarding: a switch that is the only path to others is flagged in amber,
+and the core is always last. **Select** on a wave loads exactly those
+switches into the Upgrade page.
 
 ## Requirements
 

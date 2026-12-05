@@ -1075,8 +1075,160 @@ def save_rollout(locations: Dict[str, Dict[str, int]]) -> None:
     os.replace(str(tmp), str(path))
 
 
+def _resolve_target(name: str, ip: str, name_index: Dict[str, str],
+                    short_index: Dict[str, str], ip_index: Dict[str, str],
+                    ambiguous: set = frozenset()):
+    """Map a neighbour's advertised name to an inventory switch when possible."""
+    if ip and ip in ip_index:
+        return ip_index[ip], True
+    key = (name or "").upper()
+    short = key.split(".")[0]
+    if key in ambiguous or short in ambiguous:
+        return name, False
+    hit = name_index.get(key) or short_index.get(short)
+    if hit:
+        return hit, True
+    return name, False
+
+
+def _find_link(links: Dict[tuple, Dict[str, Any]], a: str, b: str,
+               ports: set) -> Optional[tuple]:
+    for key, link in links.items():
+        if key[0] != a or key[1] != b:
+            continue
+        known = {orch.norm_port(link.get("a_port")), orch.norm_port(link.get("b_port"))}
+        known.discard("")
+        if not ports or not known or known & ports:
+            return key
+    return None
+
+
+def annotate_topology(nodes: List[Dict[str, Any]],
+                      links: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Depth from the core, single points of failure, and the upgrade order."""
+    alias = {node["id"].upper(): node["id"] for node in nodes}
+    graph: Dict[str, List[str]] = {node["id"].upper(): [] for node in nodes}
+    for link in links:
+        a, b = link["a"].upper(), link["b"].upper()
+        if a in graph and b in graph and b not in graph[a]:
+            graph[a].append(b)
+            graph[b].append(a)
+
+    declared = [node["id"].upper() for node in nodes if node.get("tier") == 2]
+    if not declared and graph:
+        declared = [max(graph, key=lambda key: len(graph[key]))]
+    roots = [key for key in declared if key in graph]
+
+    INF = 10 ** 6
+    depth = {key: INF for key in graph}
+    parent = {key: "" for key in graph}
+    queue: List[str] = []
+    for root in roots:
+        depth[root] = 0
+        queue.append(root)
+    head = 0
+    while head < len(queue):
+        current = queue[head]
+        head += 1
+        for neighbour in sorted(graph[current]):
+            if depth[neighbour] > depth[current] + 1:
+                depth[neighbour] = depth[current] + 1
+                parent[neighbour] = current
+                queue.append(neighbour)
+
+    children: Dict[str, List[str]] = {key: [] for key in graph}
+    for key, up in parent.items():
+        if up:
+            children[up].append(key)
+    downstream: Dict[str, int] = {}
+    for key in sorted(graph, key=lambda item: -depth[item]):
+        downstream[key] = sum(1 + downstream.get(child, 0) for child in children[key])
+
+    for node in nodes:
+        key = node["id"].upper()
+        hops = depth.get(key, INF)
+        node["hop"] = None if hops >= INF else hops
+        node["downstream"] = downstream.get(key, 0)
+        node["link_count"] = len(graph.get(key, []))
+        node["uplinks"] = (sum(1 for other in graph.get(key, [])
+                               if depth.get(other, INF) == hops - 1)
+                           if hops not in (0, INF) else 0)
+        node["redundant_uplink"] = node["uplinks"] >= 2
+
+    reachable = [node for node in nodes if node.get("hop") is not None]
+    waves = []
+    for index, hop in enumerate(sorted({node["hop"] for node in reachable}, reverse=True), 1):
+        members = sorted((node for node in reachable if node["hop"] == hop),
+                         key=lambda node: (node["downstream"], node["id"]))
+        rows = []
+        for node in members:
+            if not node["downstream"]:
+                note = "Leaf — nothing sits behind it"
+            elif node["redundant_uplink"]:
+                note = ("Feeds %d switch(es) over %d uplinks; traffic stays up"
+                        % (node["downstream"], node["uplinks"]))
+            else:
+                note = ("Single path for %d switch(es) — they drop until it is back"
+                        % node["downstream"])
+            if node.get("poe") and node["poe"].get("used"):
+                note += " · %d W PoE drops" % int(node["poe"]["used"])
+            rows.append({"hostname": node.get("hostname") or node["id"],
+                         "label": node.get("label") or node["id"],
+                         "ip": node["ip"],
+                         "model": node.get("model", ""),
+                         "version": node.get("version", ""),
+                         "downstream": node["downstream"],
+                         "uplinks": node["uplinks"],
+                         "redundant": node["redundant_uplink"],
+                         "poe_used": int((node.get("poe") or {}).get("used", 0)),
+                         "note": note})
+        if hop == 0:
+            label = "Core — last; the site reloads with it"
+        elif hop == 1:
+            label = "Distribution — after every leaf below it"
+        else:
+            label = "Access leaves — first; nothing behind them"
+        waves.append({"wave": index, "hop": hop, "label": label,
+                      "devices": rows,
+                      "isolates": sum(1 for row in members
+                                      if row["downstream"] and not row["redundant_uplink"])})
+
+    groups: Dict[Tuple[str, ...], List[str]] = {}
+    for node in reachable:
+        if not node["hop"]:
+            continue
+        parents = sorted({alias[other] for other in graph.get(node["id"].upper(), [])
+                          if depth.get(other) == node["hop"] - 1})
+        if len(parents) > 1:
+            groups.setdefault(tuple(parents), []).append(node.get("label") or node["id"])
+    redundant = [{"switches": list(key), "protects": names}
+                 for key, names in groups.items()]
+
+    warnings = [
+        "Upgrading %s cuts %d switch(es) off until it finishes (no alternate path)"
+        % (node.get("label") or node["id"], node["downstream"])
+        for node in reachable
+        if node["downstream"] and not node["redundant_uplink"]
+    ]
+    for group in redundant:
+        protected = ", ".join(group["protects"][:3])
+        if len(group["protects"]) > 3:
+            protected += " and %d more" % (len(group["protects"]) - 3)
+        warnings.append("%s all feed %s — upgrade them one at a time, never together"
+                        % (" and ".join(group["switches"]), protected))
+    unreachable = [{"hostname": node.get("hostname") or node["id"],
+                    "label": node.get("label") or node["id"], "ip": node["ip"]}
+                   for node in nodes if node.get("hop") is None]
+
+    order = [row["hostname"] for wave in waves for row in wave["devices"]]
+    return {"waves": waves, "order": order, "warnings": warnings,
+            "redundant": redundant, "unreachable": unreachable,
+            "roots": [alias[key] for key in roots],
+            "max_hop": max((node["hop"] for node in reachable), default=0)}
+
+
 def collect_map(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Read-only topology collection: links, PoE budget and MAC counts."""
+    """Read-only topology collection: CDP + LLDP links, PoE and MAC counts."""
     devices = devices_from_payload(payload)
     if not devices:
         raise ApiError(400, "no devices selected")
@@ -1086,9 +1238,10 @@ def collect_map(payload: Dict[str, Any]) -> Dict[str, Any]:
     apply_base()
 
     nodes: List[Dict[str, Any]] = []
-    edges: Dict[tuple, Dict[str, Any]] = {}
+    sources = {"lldp": 0, "cdp": 0, "both": 0}
     for dev in devices:
-        entry = {"id": dev.hostname, "ip": dev.ip, "model": dev.model_hint or "",
+        entry = {"id": dev.hostname, "hostname": dev.hostname, "label": dev.hostname,
+                 "ip": dev.ip, "model": dev.model_hint or "",
                  "version": "", "tier": orch.device_tier_auto(dev),
                  "managed": True, "poe": None, "macs": None,
                  "neighbors": [], "error": ""}
@@ -1108,22 +1261,18 @@ def collect_map(payload: Dict[str, Any]) -> Dict[str, Any]:
 
             lldp = orch._sh(conn, "show lldp neighbors detail", 120, dev.hostname)
             cdp = orch._sh(conn, "show cdp neighbors detail", 120, dev.hostname)
-            neighbours = orch.parse_lldp_detail(lldp) or orch.parse_cdp_detail(cdp)
+            neighbours = [item for item in orch.merge_neighbours(
+                ("lldp", orch.parse_lldp_detail(lldp)),
+                ("cdp", orch.parse_cdp_detail(cdp)))
+                if not (item["remote"].upper() == dev.hostname.upper()
+                        and (not item.get("ip") or item.get("ip") == dev.ip))]
             entry["neighbors"] = neighbours
+            for item in neighbours:
+                sources[item.get("via", "lldp")] = sources.get(item.get("via", "lldp"), 0) + 1
             entry["poe"] = orch.parse_power_inline(
                 orch._sh(conn, "show power inline", 90, dev.hostname))
             entry["macs"] = orch.parse_mac_count(
                 orch._sh(conn, "show mac address-table count", 60, dev.hostname))
-
-            for neighbour in neighbours:
-                key = (dev.hostname.upper(), neighbour["remote"].upper(),
-                       neighbour.get("local_port", ""), neighbour.get("remote_port", ""))
-                edges[key] = {
-                    "source": dev.hostname, "target": neighbour["remote"],
-                    "local_port": neighbour.get("local_port", ""),
-                    "remote_port": neighbour.get("remote_port", ""),
-                    "ip": neighbour.get("ip", ""),
-                }
         except Exception as exc:
             entry["error"] = "%s: %s" % (type(exc).__name__, exc)
             add_event("WARN", "map: %s unreadable (%s)" % (dev.hostname, exc))
@@ -1131,13 +1280,78 @@ def collect_map(payload: Dict[str, Any]) -> Dict[str, Any]:
             orch._disconnect(conn)
         nodes.append(entry)
 
-    known = {node["id"].upper() for node in nodes}
-    edge_list = list(edges.values())
-    for edge in edge_list:
-        edge["target_managed"] = edge["target"].upper() in known
-    add_event("INFO", "map collected: %d node(s), %d link(s)"
-              % (len(nodes), len(edge_list)))
-    return {"nodes": nodes, "edges": edge_list,
+    counts: Dict[str, int] = {}
+    for node in nodes:
+        counts[node["hostname"]] = counts.get(node["hostname"], 0) + 1
+    for node in nodes:
+        if counts[node["hostname"]] > 1:
+            tail = node["ip"].rsplit(".", 1)[-1] if node["ip"] else "dup"
+            node["label"] = "%s · %s" % (node["hostname"], tail)
+            node["id"] = "%s_%s" % (node["hostname"], node["ip"] or tail)
+
+    id_index = {node["id"].upper(): node["id"] for node in nodes}
+    name_index = {node["hostname"].upper(): node["id"] for node in nodes}
+    short_index: Dict[str, str] = {}
+    for node in nodes:
+        short_index.setdefault(node["hostname"].split(".")[0].upper(), node["id"])
+    ip_index = {node["ip"]: node["id"] for node in nodes if node["ip"]}
+    ambiguous = {name.upper() for name, count in counts.items() if count > 1}
+
+    edge_list: List[Dict[str, Any]] = []
+    links: Dict[tuple, Dict[str, Any]] = {}
+    seen_edges = set()
+    for node in nodes:
+        for neighbour in node["neighbors"]:
+            target, managed = _resolve_target(neighbour.get("remote", ""), neighbour.get("ip", ""),
+                                              name_index, short_index, ip_index, ambiguous)
+            edge_key = (node["id"].upper(), target.upper(),
+                        orch.norm_port(neighbour.get("local_port", "")),
+                        orch.norm_port(neighbour.get("remote_port", "")))
+            if edge_key in seen_edges:
+                continue
+            seen_edges.add(edge_key)
+            edge_list.append({
+                "source": node["id"], "target": target,
+                "local_port": neighbour.get("local_port", ""),
+                "remote_port": neighbour.get("remote_port", ""),
+                "ip": neighbour.get("ip", ""), "via": neighbour.get("via", "lldp"),
+                "target_managed": managed,
+            })
+            if not managed:
+                continue
+            a, b = sorted([node["id"].upper(), target.upper()])
+            ports = {orch.norm_port(neighbour.get("local_port", "")),
+                     orch.norm_port(neighbour.get("remote_port", ""))}
+            ports.discard("")
+            key = _find_link(links, a, b, ports)
+            if key is None:
+                key = (a, b, tuple(sorted(ports)))
+                links[key] = {"a": a, "b": b, "a_port": "", "b_port": "",
+                              "via": neighbour.get("via", "lldp"), "sources": set()}
+            link = links[key]
+            link["sources"].add(neighbour.get("via", "lldp"))
+            local_port = neighbour.get("local_port", "")
+            remote_port = neighbour.get("remote_port", "")
+            if node["id"].upper() == a:
+                link["a_port"] = link["a_port"] or local_port
+                link["b_port"] = link["b_port"] or remote_port
+            else:
+                link["b_port"] = link["b_port"] or local_port
+                link["a_port"] = link["a_port"] or remote_port
+
+    link_list = []
+    for link in links.values():
+        link_list.append({"a": id_index[link["a"]], "b": id_index[link["b"]],
+                          "a_port": link["a_port"], "b_port": link["b_port"],
+                          "via": "both" if len(link["sources"]) > 1
+                          else next(iter(link["sources"]), "lldp")})
+
+    plan = annotate_topology(nodes, link_list)
+    add_event("INFO", "map collected: %d node(s), %d managed link(s), %d unmanaged"
+              % (len(nodes), len(link_list),
+                 sum(1 for edge in edge_list if not edge["target_managed"])))
+    return {"nodes": nodes, "edges": edge_list, "links": link_list, "plan": plan,
+            "sources": sources,
             "collected": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 

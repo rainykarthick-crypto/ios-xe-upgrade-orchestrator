@@ -26,6 +26,7 @@ const state = {
   selected: new Set(),   // chosen locations survive a checklist re-render
   counters: { busy: 0, pull: 0, scp: 0 },
   pendingDevice: null,   // set by the Fleet "Upgrade" button
+  pendingWave: null,     // set by the map plan "Select" button
   pickedDevices: new Map(),  // key -> {hostname, ip, location}; survives re-render
   fleetTimer: null,
 };
@@ -141,6 +142,21 @@ function loadRoute(page) {
           $("#add-ip").value = target.ip;
           addAdhocDevice();
         }
+      }
+      if (state.pendingWave) {
+        const wave = state.pendingWave;
+        state.pendingWave = null;
+        const picker = $("#dev-location");
+        if ([...picker.options].some(opt => opt.value === wave.location)) {
+          picker.value = wave.location;
+        }
+        await loadDevicePicker();
+        wave.devices.forEach(dev => {
+          state.pickedDevices.set(devKey(dev.hostname, dev.ip),
+            { hostname: dev.hostname, ip: dev.ip, location: wave.location });
+        });
+        syncPickerChecks();
+        toast(`Wave loaded: ${wave.devices.length} switch(es)`, "ok");
       }
     });
   }
@@ -1313,7 +1329,7 @@ async function showDeviceLog(host) {
 /* ------------------------------------------------------------------ */
 /*  topology map                                                       */
 /* ------------------------------------------------------------------ */
-const MAP = { data: null, box: null, content: null, drag: null };
+const MAP = { data: null, box: null, content: null, drag: null, showPorts: false };
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 function svgEl(name, attrs, text) {
@@ -1323,52 +1339,171 @@ function svgEl(name, attrs, text) {
   return el;
 }
 
+function cut(text, n) {
+  const value = String(text == null ? "" : text);
+  return value.length > n ? value.slice(0, n - 1) + "…" : value;
+}
+
 function layoutMap(data) {
-  const nodeW = 210, nodeH = 76, gapX = 250;
-  const rowsY = { 2: 40, 1: 240, 0: 440, 3: 650 };
-  const groups = { 2: [], 1: [], 0: [], 3: [] };
-  data.nodes.forEach(node => {
-    const tier = [0, 1, 2].includes(node.tier) ? node.tier : 0;
-    groups[tier].push(node);
-  });
-  const known = new Set(data.nodes.map(node => node.id.toUpperCase()));
-  const unmanaged = [];
-  data.edges.forEach(edge => {
-    if (!edge.target_managed && !known.has(edge.target.toUpperCase())
-        && !unmanaged.some(item => item.id === edge.target)) {
-      unmanaged.push({ id: edge.target, ip: edge.ip || "", tier: 3, unmanaged: true });
+  // layered tree: core on top, each layer wrapped into rows so a big site still fits
+  const nodeW = 200, nodeH = 62, gapX = 26, gapY = 20, bandGap = 92, margin = 40;
+  const nodes = data.nodes || [];
+  const adj = {}, kids = {};
+  nodes.forEach(node => { adj[node.id] = []; kids[node.id] = []; });
+  (data.links || []).forEach(link => {
+    if (adj[link.a] && adj[link.b] && link.a !== link.b) {
+      if (!adj[link.a].includes(link.b)) adj[link.a].push(link.b);
+      if (!adj[link.b].includes(link.a)) adj[link.b].push(link.a);
     }
   });
-  groups[3] = unmanaged;
+  nodes.forEach(node => adj[node.id].sort((a, b) => a.localeCompare(b)));
 
-  const pos = {};
-  [2, 1, 0, 3].forEach(tier => {
-    groups[tier].sort((a, b) => a.id.localeCompare(b.id));
-    groups[tier].forEach((node, index) => {
-      pos[node.id] = { x: 60 + index * gapX, y: rowsY[tier], tier };
-    });
+  const depthOf = {}, parentOf = {}, seen = new Set();
+  const roots = ((data.plan && data.plan.roots) || []).filter(id => adj[id]);
+  if (!roots.length) nodes.filter(node => node.hop === 0).forEach(node => roots.push(node.id));
+  if (!roots.length && nodes.length) roots.push(nodes[0].id);
+  const queue = roots.map(id => [id, 0, ""]);
+  while (queue.length) {
+    const [id, depth, parent] = queue.shift();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    depthOf[id] = depth;
+    parentOf[id] = parent;
+    if (parent) kids[parent].push(id);
+    adj[id].forEach(next => { if (!seen.has(next)) queue.push([next, depth + 1, id]); });
+  }
+  let maxDepth = 0;
+  nodes.forEach(node => { if (seen.has(node.id)) maxDepth = Math.max(maxDepth, depthOf[node.id]); });
+  const orphanDepth = maxDepth + 1;
+  nodes.forEach(node => {
+    if (!seen.has(node.id)) { depthOf[node.id] = orphanDepth; parentOf[node.id] = ""; }
   });
-  const widest = Math.max(...Object.values(pos).map(item => item.x), 0) + nodeW + 80;
-  return { pos, width: Math.max(900, widest), height: 790, nodeW, nodeH };
+  if (nodes.some(node => depthOf[node.id] === orphanDepth)) maxDepth = orphanDepth;
+
+  const bands = [];
+  nodes.forEach(node => {
+    const depth = depthOf[node.id];
+    if (!bands[depth]) bands[depth] = [];
+    bands[depth].push(node.id);
+  });
+  for (let depth = 0; depth <= maxDepth; depth++) {
+    if (!bands[depth]) bands[depth] = [];
+    if (depth > 0) {
+      const ordered = [];
+      bands[depth - 1].forEach(parent => kids[parent].forEach(child => {
+        if (depthOf[child] === depth) ordered.push(child);
+      }));
+      bands[depth].forEach(id => { if (!ordered.includes(id)) ordered.push(id); });
+      bands[depth] = ordered;
+    }
+  }
+
+  const xOf = {}, rowOf = {}, rowsOf = [], widthOf = [];
+  for (let depth = maxDepth; depth >= 0; depth--) {
+    const ids = bands[depth];
+    if (!ids.length) { rowsOf[depth] = 0; widthOf[depth] = 0; continue; }
+    const hasKids = ids.some(id => kids[id].length);
+    if (!hasKids) {
+      // keep each parent's children together: one block per parent, wrapping into columns
+      const blocks = [];
+      ids.forEach(id => {
+        const parent = parentOf[id] || "";
+        if (!blocks.length || blocks[blocks.length - 1].parent !== parent) {
+          blocks.push({ parent, ids: [] });
+        }
+        blocks[blocks.length - 1].ids.push(id);
+      });
+      const maxRows = 4;
+      if (blocks.length <= 8) {
+        let cursorX = 0;
+        blocks.forEach(block => {
+          const cols = Math.ceil(block.ids.length / maxRows);
+          block.ids.forEach((id, index) => {
+            xOf[id] = cursorX + Math.floor(index / maxRows) * (nodeW + gapX);
+            rowOf[id] = index % maxRows;
+          });
+          cursorX += cols * (nodeW + gapX) - gapX + gapX * 2;
+        });
+        rowsOf[depth] = Math.min(maxRows, Math.max(...blocks.map(block => block.ids.length)));
+      } else {
+        const cols = Math.max(1, Math.min(9, Math.ceil(Math.sqrt(ids.length * 1.5))));
+        rowsOf[depth] = Math.ceil(ids.length / cols);
+        ids.forEach((id, index) => {
+          xOf[id] = (index % cols) * (nodeW + gapX);
+          rowOf[id] = Math.floor(index / cols);
+        });
+      }
+    } else {
+      rowsOf[depth] = 1;
+      const preferred = {};
+      ids.forEach(id => {
+        if (!kids[id].length) return;
+        const first = kids[id][0], last = kids[id][kids[id].length - 1];
+        preferred[id] = (xOf[first] + xOf[last]) / 2 + nodeW / 2;
+      });
+      const known = ids.filter(id => preferred[id] != null);
+      const fallback = known.length
+        ? known.reduce((sum, id) => sum + preferred[id], 0) / known.length
+        : nodeW / 2;
+      const ordered = ids.slice().sort((a, b) =>
+        (preferred[a] == null ? fallback : preferred[a])
+        - (preferred[b] == null ? fallback : preferred[b]) || a.localeCompare(b));
+      let right = -Infinity;
+      ordered.forEach(id => {
+        let left = (preferred[id] == null ? fallback : preferred[id]) - nodeW / 2;
+        if (left < right + gapX) left = right + gapX;
+        xOf[id] = left;
+        rowOf[id] = 0;
+        right = left + nodeW;
+      });
+    }
+    const xs = ids.map(id => xOf[id]);
+    widthOf[depth] = Math.max(...xs) + nodeW - Math.min(...xs);
+  }
+
+  const widest = Math.max(...widthOf, 0);
+  const width = widest + margin * 2;
+  bands.forEach((ids, depth) => {
+    if (!ids.length) return;
+    const xs = ids.map(id => xOf[id]);
+    const shift = margin + (widest - widthOf[depth]) / 2 - Math.min(...xs);
+    ids.forEach(id => { xOf[id] += shift; });
+  });
+
+  const pos = {}, yOf = {};
+  let cursorY = margin;
+  bands.forEach((ids, depth) => {
+    if (!ids.length) return;
+    const rows = Math.max(1, rowsOf[depth] || 1);
+    ids.forEach(id => {
+      yOf[id] = cursorY + (rowOf[id] || 0) * (nodeH + gapY);
+      pos[id] = { x: xOf[id], y: yOf[id], depth };
+    });
+    cursorY += (rows - 1) * (nodeH + gapY) + nodeH + bandGap;
+  });
+
+  return { pos, width, height: Math.max(260, cursorY - bandGap + margin),
+           nodeW, nodeH, depthOf, parentOf };
 }
 
 function applyMapBox() {
   const svg = $("#map-svg");
   if (!svg || !MAP.box) return;
   svg.setAttribute("viewBox", `${MAP.box.x} ${MAP.box.y} ${MAP.box.w} ${MAP.box.h}`);
-  svg.setAttribute("preserveAspectRatio", "xMidYMin meet");
+  svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+}
+
+const MAP_ROLE_NAME = { 2: "CORE", 1: "DIST", 0: "ACCESS" };
+const MAP_ROLE_COLOR = { 2: "#338ced", 1: "#e76624", 0: "#00a888" };
+
+function mapRole(node) {
+  if (node.hop === 0) return 2;
+  if (node.hop === 1) return 1;
+  return 0;
 }
 
 function nodeSub(node) {
   return [node.ip, node.model].filter(Boolean).join(" · ");
-}
-
-function nodeFoot(node) {
-  const bits = [];
-  if (node.version) bits.push(node.version);
-  if (node.poe) bits.push(`PoE ${node.poe.used}/${node.poe.available} W`);
-  if (node.macs != null) bits.push(`${node.macs} MAC`);
-  return bits.join(" · ");
 }
 
 function renderMap() {
@@ -1379,6 +1514,7 @@ function renderMap() {
   MAP.content = layout;
   MAP.box = { x: 0, y: 0, w: layout.width, h: layout.height };
   applyMapBox();
+  svg.classList.toggle("show-ports", MAP.showPorts);
   svg.innerHTML = "";
 
   const linkLayer = svgEl("g");
@@ -1386,50 +1522,80 @@ function renderMap() {
   svg.appendChild(linkLayer);
   svg.appendChild(nodeLayer);
 
-  const centre = id => {
-    const point = layout.pos[id];
-    return point ? { x: point.x + layout.nodeW / 2, y: point.y + layout.nodeH / 2 } : null;
+  const byId = {};
+  data.nodes.forEach(node => { byId[node.id] = node; });
+  const origin = node => {
+    const point = layout.pos[node.id];
+    return point ? { x: point.x, y: point.y } : null;
   };
 
-  data.edges.forEach(edge => {
-    const from = centre(edge.source);
-    const to = centre(edge.target);
-    if (!from || !to) return;
-    linkLayer.appendChild(svgEl("line", {
-      x1: from.x, y1: from.y, x2: to.x, y2: to.y,
-      class: "map-link" + (edge.target_managed ? "" : " unmanaged"),
+  (data.links || []).forEach(link => {
+    const left = byId[link.a], right = byId[link.b];
+    if (!left || !right) return;
+    const pa = origin(left), pb = origin(right);
+    if (!pa || !pb) return;
+    const top = pa.depth <= pb.depth ? pa : pb;
+    const bottom = pa.depth <= pb.depth ? pb : pa;
+    const x1 = top.x + layout.nodeW / 2, y1 = top.y + layout.nodeH;
+    const x2 = bottom.x + layout.nodeW / 2, y2 = bottom.y;
+    const bend = Math.max(26, Math.min(64, (y2 - y1) / 2));
+    linkLayer.appendChild(svgEl("path", {
+      d: `M${x1},${y1} C${x1},${y1 + bend} ${x2},${y2 - bend} ${x2},${y2}`,
+      class: "map-link via-" + (link.via || "lldp"),
+      "data-a": link.a, "data-b": link.b,
     }));
-    const label = [edge.local_port, edge.remote_port].filter(Boolean).join(" ↔ ");
-    if (label) {
+    const ports = [link.a_port, link.b_port].filter(Boolean).join(" ↔ ");
+    if (ports) {
       linkLayer.appendChild(svgEl("text", {
-        x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 - 4,
-        "text-anchor": "middle", class: "link-label",
-      }, label));
+        x: (x1 + x2) / 2, y: (y1 + y2) / 2, "text-anchor": "middle",
+        class: "link-label",
+      }, cut(ports, 30)));
     }
   });
 
-  const byId = {};
-  data.nodes.forEach(node => { byId[node.id] = node; });
   Object.keys(layout.pos).forEach(id => {
     const point = layout.pos[id];
-    const node = byId[id] || { id, ip: "", unmanaged: true };
+    const node = byId[id];
+    if (!node) return;
+    const role = mapRole(node);
+    const accent = MAP_ROLE_COLOR[role];
     const group = svgEl("g", { class: "map-node", "data-id": id, "data-ip": node.ip || "" });
-    const tierClass = node.unmanaged ? "tu" : "t" + point.tier;
+    group.appendChild(svgEl("title", {},
+      `${node.label || id}${node.ip ? " · " + node.ip : ""}\n${node.model || ""} ${node.version || ""}`.trim()));
     group.appendChild(svgEl("rect", {
       x: point.x, y: point.y, width: layout.nodeW, height: layout.nodeH,
-      rx: 12, class: "node-rect " + tierClass,
+      rx: 10, class: "node-rect",
     }));
-    group.appendChild(svgEl("text", { x: point.x + 12, y: point.y + 24, class: "node-title" },
-                            id.slice(0, 26)));
-    group.appendChild(svgEl("text", { x: point.x + 12, y: point.y + 42, class: "node-sub" },
-                            nodeSub(node).slice(0, 34)));
-    group.appendChild(svgEl("text", { x: point.x + 12, y: point.y + 60, class: "node-sub" },
-                            nodeFoot(node).slice(0, 36)));
-    if (node.unmanaged) {
+    group.appendChild(svgEl("rect", {
+      x: point.x, y: point.y + 8, width: 3.5, height: layout.nodeH - 16,
+      rx: 2, fill: accent,
+    }));
+    group.appendChild(svgEl("text", {
+      x: point.x + 14, y: point.y + 22, class: "node-title",
+    }, cut(node.label || id, 24)));
+    group.appendChild(svgEl("text", {
+      x: point.x + 14, y: point.y + 39, class: "node-sub",
+    }, cut(nodeSub(node) || "—", 30)));
+    group.appendChild(svgEl("text", {
+      x: point.x + 14, y: point.y + 55, class: "node-sub node-ver",
+    }, cut(node.version || "version unknown", 18)));
+    group.appendChild(svgEl("text", {
+      x: point.x + layout.nodeW - 12, y: point.y + 22, "text-anchor": "end",
+      class: "node-role", fill: accent,
+    }, MAP_ROLE_NAME[role]));
+    if (node.hop == null) {
       group.appendChild(svgEl("text", {
-        x: point.x + layout.nodeW - 12, y: point.y + 24,
-        "text-anchor": "end", class: "node-badge",
-      }, "UNMANAGED"));
+        x: point.x + layout.nodeW - 12, y: point.y + 55, "text-anchor": "end",
+        class: "node-badge bad",
+      }, "NO LINK"));
+    } else {
+      const edges = (data.edges || []).filter(item => item.source === id && !item.target_managed).length;
+      if (edges) {
+        group.appendChild(svgEl("text", {
+          x: point.x + layout.nodeW - 12, y: point.y + 55, "text-anchor": "end",
+          class: "node-badge",
+        }, `+${edges} edge`));
+      }
     }
     nodeLayer.appendChild(group);
   });
@@ -1438,11 +1604,17 @@ function renderMap() {
 
 function applyMapSearch() {
   const query = ($("#map-search").value || "").trim().toLowerCase();
+  const lit = new Set();
   $$("#map-svg .map-node").forEach(group => {
     const hit = !query || group.dataset.id.toLowerCase().includes(query)
       || (group.dataset.ip || "").includes(query);
+    if (hit) lit.add(group.dataset.id);
     group.classList.toggle("dim", !!query && !hit);
     group.classList.toggle("hit", !!query && hit);
+  });
+  $$("#map-svg .map-link").forEach(link => {
+    const on = !query || lit.has(link.dataset.a) || lit.has(link.dataset.b);
+    link.classList.toggle("dim", !!query && !on);
   });
 }
 
@@ -1450,12 +1622,16 @@ function showMapDetail(id) {
   const node = (MAP.data.nodes || []).find(item => item.id === id);
   if (!node) return;
   $("#map-detail-card").style.display = "block";
-  $("#map-detail-title").textContent = node.id;
+  $("#map-detail-title").textContent = node.label || node.id;
   const rows = [
     ["IP", node.ip || "—"],
     ["Model", node.model || "—"],
     ["Version", node.version || "—"],
-    ["Tier", ["Access", "Distribution", "Core"][node.tier] || "—"],
+    ["Layer", MAP_ROLE_NAME[mapRole(node)] || "—"],
+    ["Hops from core", node.hop == null ? "not connected" : String(node.hop)],
+    ["Managed links", String(node.link_count || 0)],
+    ["Switches below", node.downstream ? String(node.downstream) : "none"],
+    ["Redundant uplink", node.redundant_uplink ? "yes" : "no"],
     ["PoE", node.poe ? `${node.poe.used} W of ${node.poe.available} W` : "—"],
     ["MAC entries", node.macs != null ? String(node.macs) : "—"],
   ];
@@ -1463,13 +1639,14 @@ function showMapDetail(id) {
   const links = (node.neighbors || []).map(item =>
     `<tr><td class="mono">${esc(item.local_port || "—")}</td>` +
     `<td>${esc(item.remote || "—")}</td>` +
-    `<td class="mono">${esc(item.remote_port || "—")}</td></tr>`).join("");
+    `<td class="mono">${esc(item.remote_port || "—")}</td>` +
+    `<td>${esc((item.via || "").toUpperCase())}</td></tr>`).join("");
   $("#map-detail-body").innerHTML =
     rows.map(([key, value]) =>
       `<div class="run-line"><span class="muted">${esc(key)}</span><span>${esc(value)}</span></div>`).join("") +
     (links
       ? `<div class="table-wrap" style="margin-top:12px"><table class="table">` +
-        `<thead><tr><th>Local port</th><th>Neighbour</th><th>Remote port</th></tr></thead>` +
+        `<thead><tr><th>Local port</th><th>Neighbour</th><th>Remote port</th><th>Source</th></tr></thead>` +
         `<tbody>${links}</tbody></table></div>`
       : "");
 }
@@ -1484,9 +1661,13 @@ async function collectMap() {
     const data = await api("/api/map", { body: { locations: [location] } });
     MAP.data = data;
     $("#map-empty").style.display = "none";
+    const sources = data.sources || {};
     $("#map-status").textContent =
-      `${data.nodes.length} switches · ${data.edges.length} links · ${data.collected}`;
+      `${data.nodes.length} switches · ${(data.links || []).length} links · ` +
+      `LLDP ${sources.lldp || 0} / CDP ${sources.cdp || 0} / both ${sources.both || 0} · ` +
+      data.collected;
     renderMap();
+    renderPlan();
     toast("Map collected", "ok");
   } catch (err) {
     toast("Map failed: " + err.message, "bad");
@@ -1502,6 +1683,74 @@ function resetMapView() {
   applyMapBox();
 }
 
+function mapZoom(factor) {
+  if (!MAP.box || !MAP.content) return;
+  const box = MAP.box;
+  const cx = box.x + box.w / 2, cy = box.y + box.h / 2;
+  const limit = MAP.content.width * 1.6;
+  const nextW = Math.min(limit, Math.max(MAP.content.width / 8, box.w * factor));
+  const scale = nextW / box.w;
+  MAP.box = { x: cx - (cx - box.x) * scale, y: cy - (cy - box.y) * scale,
+              w: nextW, h: box.h * scale };
+  applyMapBox();
+}
+
+function renderPlan() {
+  const plan = MAP.data && MAP.data.plan;
+  const card = $("#map-plan-card");
+  const body = $("#map-plan-body");
+  if (!card || !body) return;
+  if (!plan || !plan.waves.length) {
+    card.style.display = "none";
+    return;
+  }
+  card.style.display = "";
+  const unreachable = plan.unreachable || [];
+  $("#map-plan-summary").textContent =
+    `${plan.order.length} switch(es) in ${plan.waves.length} wave(s) · ` +
+    `${unreachable.length} without a managed link`;
+  $("#map-plan-body").innerHTML = plan.waves.map(wave =>
+    wave.devices.map((dev, index) =>
+      `<tr>` +
+      (index === 0
+        ? `<td rowspan="${wave.devices.length}" class="wave-cell">` +
+          `<b>Wave ${wave.wave}</b>` +
+          `<div class="muted">${esc(wave.label)}</div>` +
+          `<button class="btn btn-ghost btn-xs" data-wave="${wave.wave}">Select</button>` +
+          `</td>`
+        : "") +
+      `<td>${esc(dev.label || dev.hostname)}</td>` +
+      `<td class="mono">${esc(dev.ip || "—")}</td>` +
+      `<td>${esc(dev.model || "—")}</td>` +
+      `<td class="mono">${esc(dev.version || "—")}</td>` +
+      `<td class="num">${dev.downstream}</td>` +
+      `<td class="num">${dev.uplinks}</td>` +
+      `<td class="${dev.downstream && !dev.redundant ? "warn-text" : "muted"}">` +
+      `${esc(dev.note)}</td></tr>`).join("")).join("");
+  const warn = $("#map-plan-warn");
+  if (plan.warnings && plan.warnings.length) {
+    warn.style.display = "";
+    warn.innerHTML = plan.warnings.map(text =>
+      `<div class="plan-warn">${esc(text)}</div>`).join("");
+  } else {
+    warn.style.display = "none";
+  }
+  $$("#map-plan-body [data-wave]").forEach(btn => {
+    btn.addEventListener("click", () => useWave(Number(btn.dataset.wave)));
+  });
+}
+
+function useWave(index) {
+  const plan = MAP.data && MAP.data.plan;
+  const wave = plan && plan.waves.find(item => item.wave === index);
+  if (!wave) return;
+  state.pendingWave = {
+    location: $("#map-location").value,
+    devices: wave.devices.map(dev => ({ hostname: dev.hostname, ip: dev.ip })),
+  };
+  location.hash = "#/upgrade";
+}
+
 function exportMapSvg() {
   if (!MAP.data || !MAP.content) { toast("Collect a map first", "warn"); return; }
   const clone = $("#map-svg").cloneNode(true);
@@ -1511,15 +1760,20 @@ function exportMapSvg() {
   clone.setAttribute("viewBox", `0 0 ${MAP.content.width} ${MAP.content.height}`);
   const style = svgEl("style", {});
   style.textContent =
-    ".node-rect{fill:#131c31;stroke:#5b8cff;stroke-width:1.5}" +
-    ".node-rect.t0{stroke:#34d399}.node-rect.t1{stroke:#5b8cff}.node-rect.t2{stroke:#8b5cf6}" +
-    ".node-rect.tu{fill:#0e1526;stroke:#7f8ca6;stroke-dasharray:5 4}" +
-    ".node-title{fill:#e8edf7;font:650 13.5px sans-serif}" +
-    ".node-sub{fill:#8b97b0;font:11.5px monospace}" +
-    ".node-badge{fill:#7f8ca6;font:10px sans-serif}" +
-    ".map-link{stroke:#8b97b0;stroke-width:1.6}" +
-    ".map-link.unmanaged{stroke-dasharray:4 4}" +
-    ".link-label{fill:#7f8ca6;font:10px monospace}";
+    ".node-rect{fill:#121a2d;stroke:#2c3a56;stroke-width:1}" +
+    ".node-title{fill:#e8edf7;font:600 12.5px sans-serif}" +
+    ".node-sub{fill:#8b97b0;font:10.5px ui-monospace,monospace}" +
+    ".node-ver{fill:#aab6cc}" +
+    ".node-role{font:600 9px sans-serif;letter-spacing:.9px}" +
+    ".node-badge{fill:#7f8ca6;font:9.5px ui-monospace,monospace}" +
+    ".node-badge.bad{fill:#fbb315}" +
+    ".map-link{fill:none;stroke:#3c4a66;stroke-width:1.5}" +
+    ".map-link.via-cdp{stroke:#5b6f96;stroke-dasharray:5 4}" +
+    ".map-link.via-both{stroke:#6f86ad}" +
+    ".map-link:hover{stroke:#93a8cc;stroke-width:2.2}" +
+    ".link-label{fill:#b7c2d8;font:9.5px ui-monospace,monospace;opacity:0}" +
+    ".map-link:hover+.link-label,#map-svg.show-ports .link-label{opacity:1}" +
+    "text{paint-order:stroke;stroke:#0b1220;stroke-width:3px;stroke-linejoin:round}";
   const background = svgEl("rect", {
     x: 0, y: 0, width: MAP.content.width, height: MAP.content.height, fill: "#0b1220",
   });
@@ -1810,6 +2064,13 @@ function wire() {
   $("#map-search").addEventListener("input", applyMapSearch);
   $("#map-export").addEventListener("click", exportMapSvg);
   $("#map-reset").addEventListener("click", resetMapView);
+  $("#map-zoom-in").addEventListener("click", () => mapZoom(0.8));
+  $("#map-zoom-out").addEventListener("click", () => mapZoom(1.25));
+  $("#map-ports").addEventListener("change", ev => {
+    MAP.showPorts = ev.target.checked;
+    $("#map-svg").classList.toggle("show-ports", MAP.showPorts);
+    if (MAP.data) renderMap();
+  });
   $("#map-svg").addEventListener("click", ev => {
     const group = ev.target.closest(".map-node");
     if (group) showMapDetail(group.dataset.id);
@@ -1820,16 +2081,18 @@ function wire() {
 
   const wrap = $("#map-wrap");
   wrap.addEventListener("wheel", ev => {
-    if (!MAP.box) return;
+    if (!MAP.box || !MAP.content) return;
     ev.preventDefault();
-    const factor = ev.deltaY < 0 ? 0.9 : 1.1;
+    const rect = $("#map-svg").getBoundingClientRect();
     const box = MAP.box;
-    const cx = box.x + box.w / 2;
-    const cy = box.y + box.h / 2;
-    box.w *= factor;
-    box.h *= factor;
-    box.x = cx - box.w / 2;
-    box.y = cy - box.h / 2;
+    const px = box.x + ((ev.clientX - rect.left) / Math.max(1, rect.width)) * box.w;
+    const py = box.y + ((ev.clientY - rect.top) / Math.max(1, rect.height)) * box.h;
+    const factor = ev.deltaY < 0 ? 0.88 : 1.14;
+    const limit = MAP.content.width * 1.6;
+    const nextW = Math.min(limit, Math.max(MAP.content.width / 8, box.w * factor));
+    const scale = nextW / box.w;
+    MAP.box = { x: px - (px - box.x) * scale, y: py - (py - box.y) * scale,
+                w: nextW, h: box.h * scale };
     applyMapBox();
   }, { passive: false });
   wrap.addEventListener("pointerdown", ev => {

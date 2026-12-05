@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.1.0"
+VERSION = "1.4.0"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -2149,6 +2149,56 @@ def parse_cdp_detail(output: str) -> List[Dict[str, str]]:
     if current:
         entries.append(current)
     return [entry for entry in entries if entry.get("remote")]
+
+
+_PORT_FAMILY = {
+    "g": "gigabitethernet", "gi": "gigabitethernet", "gig": "gigabitethernet",
+    "gige": "gigabitethernet", "t": "tengigabitethernet", "te": "tengigabitethernet",
+    "tengige": "tengigabitethernet", "twe": "twentyfivegige", "tf": "twentyfivegige",
+    "fo": "fortygigabitethernet", "fortygige": "fortygigabitethernet",
+    "hu": "hundredgige", "hun": "hundredgige",
+    "e": "ethernet", "et": "ethernet", "eth": "ethernet",
+    "f": "fastethernet", "fa": "fastethernet",
+    "po": "port-channel", "port-channel": "port-channel",
+}
+
+
+def norm_port(value: str) -> str:
+    """Expand a short interface name so CDP and LLDP ports compare equal."""
+    text = (value or "").strip().lower()
+    match = re.match(r"^([a-z][a-z\-]*?)([0-9].*)$", text)
+    if not match:
+        return text
+    return _PORT_FAMILY.get(match.group(1), match.group(1)) + match.group(2)
+
+
+def merge_neighbours(*groups: Tuple[str, List[Dict[str, str]]]) -> List[Dict[str, str]]:
+    """One entry per local port, merging what LLDP and CDP each reported."""
+    merged: Dict[Tuple[str, str], Dict[str, str]] = {}
+    order: List[Tuple[str, str]] = []
+    for via, entries in groups:
+        for entry in entries or []:
+            remote = (entry.get("remote") or "").strip()
+            if not remote:
+                continue
+            local = (entry.get("local_port") or "").strip()
+            key = (remote.upper(), norm_port(local))
+            target = merged.get(key)
+            if target is None and not local:
+                target = next((item for item in merged.values()
+                               if item["remote"].upper() == remote.upper()), None)
+            if target is None:
+                target = {"remote": remote, "local_port": local,
+                          "remote_port": entry.get("remote_port", ""),
+                          "ip": entry.get("ip", ""), "via": via}
+                merged[key] = target
+                order.append(key)
+                continue
+            target["via"] = via if target.get("via") == via else "both"
+            for field in ("local_port", "remote_port", "ip"):
+                if not target.get(field) and entry.get(field):
+                    target[field] = entry[field]
+    return [merged[key] for key in order]
 
 
 def parse_power_inline(output: str) -> Optional[Dict[str, float]]:
@@ -5946,6 +5996,28 @@ def run_validation(verbose: bool = True) -> int:
     def t_auto_purge_enabled() -> bool:
         return AUTO_PURGE_STALE is True
 
+    def t_port_names_normalise() -> bool:
+        return (norm_port("Gi1/0/13") == norm_port("GigabitEthernet1/0/13")
+                and norm_port("Te1/1/1") == norm_port("TenGigabitEthernet1/1/1")
+                and norm_port("Po1") != norm_port("Gi1/0/1"))
+
+    def t_merge_prefers_both() -> bool:
+        lldp = [{"local_port": "Gi1/0/1", "remote": "SW2", "remote_port": "Gi1/0/2"}]
+        cdp = [{"local_port": "GigabitEthernet1/0/1", "remote": "SW2",
+                "remote_port": "GigabitEthernet1/0/2", "ip": "10.0.0.2"}]
+        merged = merge_neighbours(("lldp", lldp), ("cdp", cdp))
+        return (len(merged) == 1 and merged[0]["via"] == "both"
+                and merged[0]["ip"] == "10.0.0.2"
+                and merged[0]["local_port"] == "Gi1/0/1")
+
+    def t_merge_keeps_distinct_ports() -> bool:
+        lldp = [{"local_port": "Gi1/0/1", "remote": "SW2"},
+                {"local_port": "Gi1/0/2", "remote": "SW2"}]
+        return len(merge_neighbours(("lldp", lldp), ("cdp", []))) == 2
+
+    add("port names normalise", t_port_names_normalise)
+    add("cdp+lldp merge once", t_merge_prefers_both)
+    add("cdp+lldp parallel links", t_merge_keeps_distinct_ports)
     add("bundled tool resolution", t_tool_resolution)
     add("boot path final segment", t_boot_path_segment)
     add("pscp uses -hostkey", t_pscp_hostkey_flag)

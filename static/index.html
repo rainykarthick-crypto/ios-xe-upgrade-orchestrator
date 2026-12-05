@@ -538,14 +538,19 @@ verify /md5 flash:&lt;image&gt;</pre>
           <label class="field"><span>Location</span><select id="map-location"></select></label>
           <button class="btn btn-primary" id="map-collect">Collect map</button>
           <label class="field"><span>Search</span><input id="map-search" placeholder="hostname or IP"></label>
+          <button class="btn btn-ghost" id="map-zoom-out" title="Zoom out">−</button>
+          <button class="btn btn-ghost" id="map-zoom-in" title="Zoom in">+</button>
+          <button class="btn btn-ghost" id="map-reset">Fit</button>
+          <label class="check"><input type="checkbox" id="map-ports"> Ports</label>
           <button class="btn btn-ghost" id="map-export">Export SVG</button>
-          <button class="btn btn-ghost" id="map-reset">Reset view</button>
         </div>
         <div class="map-legend">
           <span class="lg lg-core"></span> Core
           <span class="lg lg-dist"></span> Distribution
           <span class="lg lg-access"></span> Access
-          <span class="lg lg-unmanaged"></span> Unmanaged neighbour
+          <span class="lg lg-solid"></span> LLDP + CDP
+          <span class="lg lg-lldp"></span> LLDP only
+          <span class="lg lg-cdp"></span> CDP only
         </div>
         <div class="map-wrap" id="map-wrap">
           <svg id="map-svg" xmlns="http://www.w3.org/2000/svg"></svg>
@@ -559,6 +564,31 @@ verify /md5 flash:&lt;image&gt;</pre>
           <button class="btn btn-ghost" id="map-detail-close">Close</button>
         </div>
         <div id="map-detail-body"></div>
+      </div>
+
+      <div class="card" id="map-plan-card" style="display:none">
+        <div class="card-head">
+          <h2>Upgrade plan — leaves first</h2>
+          <span class="muted" id="map-plan-summary"></span>
+        </div>
+        <div class="hint">
+          Each wave starts only after the wave below it has completed. A switch reloads
+          alone, so its upstream stays up and the rest of the site keeps its path.
+          Switches that both feed the same downstream are flagged below — run those
+          one at a time.
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Wave</th><th>Switch</th><th>IP</th><th>Model</th><th>Version</th>
+                <th class="num">Below</th><th class="num">Uplinks</th><th>What happens on reload</th>
+              </tr>
+            </thead>
+            <tbody id="map-plan-body"></tbody>
+          </table>
+        </div>
+        <div id="map-plan-warn" style="display:none"></div>
       </div>
     </section>
 
