@@ -25,6 +25,7 @@ const state = {
   locations: [],
   selected: new Set(),   // chosen locations survive a checklist re-render
   counters: { busy: 0, pull: 0, scp: 0 },
+  pendingDevice: null,   // set by the Fleet "Upgrade" button
   fleetTimer: null,
 };
 
@@ -116,7 +117,29 @@ function loadRoute(page) {
     if (!state.methodTouched) {
       api("/api/settings").then(s => setMethod(s.method || "scp")).catch(() => {});
     }
-    loadLocations().then(() => { refreshUpgrade(); loadRolloutPlan(); });
+    loadLocations().then(async () => {
+      refreshUpgrade();
+      loadRolloutPlan();
+      if (state.pendingDevice) {
+        const target = state.pendingDevice;
+        state.pendingDevice = null;
+        const picker = $("#dev-location");
+        if ([...picker.options].some(opt => opt.value === target.location)) {
+          picker.value = target.location;
+        }
+        await loadDevicePicker();
+        const box = [...document.querySelectorAll("#dev-list input.dev-pick")]
+          .find(input => input.dataset.host === target.hostname);
+        if (box) {
+          box.checked = true;
+          updateDevCount();
+        } else {
+          $("#add-host").value = target.hostname;
+          $("#add-ip").value = target.ip;
+          addAdhocDevice();
+        }
+      }
+    });
   }
   if (page === "transfers") {
     loadAgents();
@@ -266,6 +289,13 @@ async function loadLocations() {
       ? state.locations.map(l => `<option value="${esc(l.name)}">${esc(l.name)} (${l.count})</option>`).join("")
       : '<option value="">no location files</option>';
     if (mcurrent && state.locations.some(l => l.name === mcurrent)) msel.value = mcurrent;
+
+    const dsel = $("#dev-location");
+    const dcurrent = dsel.value;
+    dsel.innerHTML = state.locations.length
+      ? state.locations.map(l => `<option value="${esc(l.name)}">${esc(l.name)} (${l.count})</option>`).join("")
+      : '<option value="">no location files</option>';
+    if (dcurrent && state.locations.some(l => l.name === dcurrent)) dsel.value = dcurrent;
   } catch (err) {
     toast("Locations: " + err.message, "bad");
   }
@@ -285,7 +315,7 @@ async function loadFleet() {
 function renderFleet(devices, scanned) {
   const body = $("#fleet-body");
   if (!devices || !devices.length) {
-    body.innerHTML = '<tr class="empty"><td colspan="6">No devices in this location file.</td></tr>';
+    body.innerHTML = '<tr class="empty"><td colspan="7">No devices in this location file.</td></tr>';
     return;
   }
   body.innerHTML = devices.map(dev => {
@@ -302,6 +332,7 @@ function renderFleet(devices, scanned) {
       <td class="mono">${esc(s.version || "—")}</td>
       <td class="mono">${esc(s.target || "—")}</td>
       <td>${status}</td>
+      <td><button class="btn btn-ghost btn-xs" data-upgrade="${esc(dev.hostname)}" data-ip="${esc(dev.ip)}">Upgrade</button></td>
     </tr>`;
   }).join("");
 }
@@ -351,6 +382,58 @@ function selectedLocations() {
   const chosen = new Set(Array.from(state.selected));
   $$("#upgrade-locations input:checked").forEach(input => chosen.add(input.value));
   return Array.from(chosen);
+}
+
+function pickedDevices() {
+  return $$("#dev-list input.dev-pick:checked").map(box => ({
+    hostname: box.dataset.host, ip: box.dataset.ip, location: box.dataset.loc,
+  }));
+}
+
+function updateDevCount() {
+  const count = pickedDevices().length;
+  $("#dev-count").textContent = count ? `${count} device(s) selected` : "none selected";
+}
+
+async function loadDevicePicker() {
+  const location = $("#dev-location").value;
+  const box = $("#dev-list");
+  if (!location) {
+    box.innerHTML = '<span class="empty">No location files in the base directory.</span>';
+    updateDevCount();
+    return;
+  }
+  box.innerHTML = '<span class="empty">Loading…</span>';
+  try {
+    const d = await api("/api/locations/" + encodeURIComponent(location));
+    const devices = d.devices || [];
+    if (!devices.length) {
+      box.innerHTML = '<span class="empty">No devices in this location.</span>';
+      updateDevCount();
+      return;
+    }
+    box.innerHTML = devices.map(dev =>
+      `<label><input type="checkbox" class="dev-pick" data-host="${esc(dev.hostname)}" ` +
+      `data-ip="${esc(dev.ip)}" data-loc="${esc(location)}"> ${esc(dev.hostname)} ` +
+      `<span class="muted mono">${esc(dev.ip)}</span></label>`).join("");
+    updateDevCount();
+  } catch (err) {
+    box.innerHTML = `<span class="empty">${esc(err.message)}</span>`;
+  }
+}
+
+function addAdhocDevice() {
+  const host = $("#add-host").value.trim();
+  const ip = $("#add-ip").value.trim();
+  if (!host || !/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+    toast("Enter a hostname and a valid IPv4 address", "warn");
+    return;
+  }
+  const area = $("#upgrade-hosts");
+  area.value = (area.value.trim() ? area.value.trim() + "\n" : "") + host + "=" + ip;
+  $("#add-host").value = "";
+  $("#add-ip").value = "";
+  toast("Added " + host, "ok");
 }
 
 async function refreshUpgrade() {
@@ -406,17 +489,19 @@ function renderDevices(rows) {
 }
 
 async function startRun() {
-  const locations = selectedLocations();
-  const hosts = $("#upgrade-hosts").value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-  if (!locations.length && !hosts.length) {
-    toast("Select a location or add a host", "warn");
+  const picked = pickedDevices();
+  const locations = picked.length ? [] : selectedLocations();
+  const hosts = picked.length ? [] :
+    $("#upgrade-hosts").value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+  if (!picked.length && !locations.length && !hosts.length) {
+    toast("Pick specific devices, a location, or add a host", "warn");
     return;
   }
   const btn = $("#run-start");
   btn.disabled = true;
   try {
     const d = await api("/api/run", { body: {
-      locations, hosts,
+      locations, hosts, devices: picked,
       method: currentMethod(),
       dry_run: $("#opt-dry").checked,
       verify_hash: $("#opt-hash").checked,
@@ -1395,6 +1480,31 @@ function wire() {
 
   $("#fleet-location").addEventListener("change", loadFleet);
   $("#fleet-scan").addEventListener("click", scanFleet);
+
+  $("#fleet-body").addEventListener("click", ev => {
+    const btn = ev.target.closest("button[data-upgrade]");
+    if (!btn) return;
+    state.pendingDevice = {
+      hostname: btn.dataset.upgrade,
+      ip: btn.dataset.ip,
+      location: $("#fleet-location").value || "",
+    };
+    if (location.hash === "#/upgrade") route();
+    else location.hash = "#/upgrade";
+  });
+
+  $("#dev-location").addEventListener("change", loadDevicePicker);
+  $("#dev-load").addEventListener("click", loadDevicePicker);
+  $("#dev-all").addEventListener("click", () => {
+    $$("#dev-list input.dev-pick").forEach(box => { box.checked = true; });
+    updateDevCount();
+  });
+  $("#dev-none").addEventListener("click", () => {
+    $$("#dev-list input.dev-pick").forEach(box => { box.checked = false; });
+    updateDevCount();
+  });
+  $("#dev-list").addEventListener("change", updateDevCount);
+  $("#add-device").addEventListener("click", addAdhocDevice);
 
   $("#upgrade-locations").addEventListener("change", ev => {
     const box = ev.target.closest('input[type="checkbox"]');

@@ -20,6 +20,8 @@ created next to the executable on first run.
 - State-driven install loop, no fixed sleeps; one command per poll
 - MD5 verification, post-reboot version check, config drift detection
 - Per-device retry limits and a fleet abort gate
+- Upgrade a whole location, a chosen subset of devices, or a single switch
+  added by hand; Fleet has a one-click Upgrade button per row
 
 **Transfers**
 - SCP push (paramiko SFTP first, pscp as fallback)
@@ -116,12 +118,14 @@ Allow the server ports inbound only from the switch management VLAN.
 
 ## Verification
 
-- 31 functional checks: navigation, every API, TFTP/FTP downloads, SCP
+`python smoke_test.py` drives the real server against simulated switches.
+
+- 32 functional checks: navigation, every API, TFTP/FTP downloads, SCP
   receive, firmware upload, Excel import, manual agent counts, rollout plan,
-  LLDP topology, topology map, access-before-core wave order, three full
-  upgrade runs, backups by location and IP, token enforcement, keep-alive
-- 52 orchestrator self-tests (console self-tests are available
-  through the console)
+  LLDP topology, topology map, access-before-core wave order, a run limited
+  to the selected devices only, three full upgrade runs, backups by location
+  and IP, token enforcement, keep-alive
+- 52 orchestrator self-tests
 - 11 security probes: traversal, upload, injection, auth, secrets, CSRF,
   headers
 

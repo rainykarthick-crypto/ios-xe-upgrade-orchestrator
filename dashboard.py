@@ -174,7 +174,24 @@ def apply_base() -> None:
 
 
 def devices_from_payload(payload: Dict[str, Any]) -> List[Any]:
+    """Devices for a run.
+
+    An explicit ``devices`` list wins: that is how a single switch, or a
+    handful picked out of a location, is upgraded without touching the rest
+    of the site.  Otherwise whole locations and ad-hoc hosts apply.
+    """
     devices: List[Any] = []
+    for item in payload.get("devices") or []:
+        if not isinstance(item, dict):
+            continue
+        host = str(item.get("hostname") or "").strip()
+        ip = str(item.get("ip") or "").strip()
+        location = str(item.get("location") or "adhoc").strip() or "adhoc"
+        if host and ip:
+            devices.append(orch.Device(hostname=host, ip=ip, location=location))
+    if devices:
+        return devices
+
     for loc in payload.get("locations") or []:
         devices.extend(orch.load_location_devices(loc))
     for item in payload.get("hosts") or []:
@@ -395,7 +412,8 @@ def start_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     apply_base()
     orch.load_model_catalogue()
     orch.refresh_firmware_sizes()
-    apply_run_settings(list(payload.get("locations") or []))
+    run_locations = sorted({dev.location for dev in devices if dev.location})
+    apply_run_settings(run_locations)
     orch.SHUTDOWN_REQ.clear()
     orch.RUN_ID = time.strftime("%Y%m%d_%H%M%S")
     orch.DRY_RUN = bool(payload.get("dry_run"))
@@ -418,7 +436,7 @@ def start_run(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     with STATE_LOCK:
         RUN.update({"id": orch.RUN_ID, "active": True, "started": time.time(),
-                    "finished": 0.0, "locations": list(payload.get("locations") or []),
+                    "finished": 0.0, "locations": run_locations,
                     "mode": ("dry-run " if orch.DRY_RUN else "") + method.upper(),
                     "error": "", "phase": "starting", "ticket": ticket})
     add_event("INFO", "run %s started: %d device(s), %s%s"
@@ -427,8 +445,7 @@ def start_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                  (" ticket " + ticket) if ticket else ""))
     notify("run_started", {"status": "started", "devices": len(devices),
                            "method": method, "dry_run": orch.DRY_RUN,
-                           "ticket": ticket,
-                           "locations": list(payload.get("locations") or [])})
+                           "ticket": ticket, "locations": run_locations})
 
     ctx = orch.RunCtx(user=user, pw=pw, enable_pw=enable, location="")
     thread = threading.Thread(target=_run_thread, args=(devices, ctx), daemon=True)

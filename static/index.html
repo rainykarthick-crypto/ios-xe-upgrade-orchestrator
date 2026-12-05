@@ -172,7 +172,7 @@
         <div class="table-wrap">
           <table class="table">
             <thead>
-              <tr><th>Hostname</th><th>IP</th><th>Model</th><th>Current</th><th>Target</th><th>Status</th></tr>
+              <tr><th>Hostname</th><th>IP</th><th>Model</th><th>Current</th><th>Target</th><th>Status</th><th></th></tr>
             </thead>
             <tbody id="fleet-body">
               <tr class="empty"><td colspan="6">Select a location and scan to read the fleet.</td></tr>
@@ -194,10 +194,15 @@
             <span>Locations</span>
             <div id="upgrade-locations" class="checklist"></div>
           </label>
-          <label class="field">
+          <div class="field">
             <span>Ad-hoc devices <em>(hostname=ip, one per line)</em></span>
             <textarea id="upgrade-hosts" rows="4" placeholder="SW1=10.0.0.1"></textarea>
-          </label>
+            <div class="form-row" style="margin-top:6px">
+              <input id="add-host" placeholder="hostname">
+              <input id="add-ip" placeholder="10.0.0.1">
+              <button type="button" class="btn btn-ghost" id="add-device">Add device</button>
+            </div>
+          </div>
           <div class="field">
             <span>Transfer method</span>
             <div class="segmented" id="method-seg">
@@ -211,6 +216,20 @@
             <span>Options</span>
             <label class="check"><input type="checkbox" id="opt-dry"> Dry run (read-only)</label>
             <label class="check"><input type="checkbox" id="opt-hash" checked> Verify image MD5</label>
+          </div>
+        </div>
+
+        <div class="field" style="margin-top:14px">
+          <span>Specific devices <em>(optional - upgrades only the switches ticked here)</em></span>
+          <div class="form-row">
+            <select id="dev-location"></select>
+            <button type="button" class="btn btn-ghost" id="dev-load">Load devices</button>
+            <button type="button" class="btn btn-ghost" id="dev-all">Select all</button>
+            <button type="button" class="btn btn-ghost" id="dev-none">Clear</button>
+            <span class="hint" id="dev-count">none selected</span>
+          </div>
+          <div id="dev-list" class="checklist">
+            <span class="empty">Choose a location and press Load devices.</span>
           </div>
         </div>
         <div class="form-grid" style="margin-top:12px">
