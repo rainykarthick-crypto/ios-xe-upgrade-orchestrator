@@ -164,6 +164,7 @@
             <span>Location</span>
             <select id="fleet-location"></select>
           </label>
+          <label class="field"><span>Search</span><input id="fleet-search" placeholder="hostname or IP"></label>
           <button class="btn btn-primary" id="fleet-scan">Scan devices</button>
           <button class="btn btn-ghost" id="fleet-import">Import Excel</button>
           <input type="file" id="fleet-file" accept=".xlsx,.xlsm" hidden>
@@ -201,6 +202,7 @@
               <input id="add-host" placeholder="hostname">
               <input id="add-ip" placeholder="10.0.0.1">
               <button type="button" class="btn btn-ghost" id="add-device">Add device</button>
+              <button type="button" class="btn btn-ghost" id="add-to-location">Save to location</button>
             </div>
           </div>
           <div class="field">
@@ -223,6 +225,7 @@
           <span>Specific devices <em>(optional - upgrades only the switches ticked here)</em></span>
           <div class="form-row">
             <select id="dev-location"></select>
+            <input id="dev-search" placeholder="search hostname or IP">
             <button type="button" class="btn btn-ghost" id="dev-load">Load devices</button>
             <button type="button" class="btn btn-ghost" id="dev-all">Select all</button>
             <button type="button" class="btn btn-ghost" id="dev-none">Clear</button>

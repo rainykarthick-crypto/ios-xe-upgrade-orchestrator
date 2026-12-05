@@ -1100,6 +1100,301 @@ def collect_map(payload: Dict[str, Any]) -> Dict[str, Any]:
             "collected": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 
+# ---------------------------------------------------------------------------
+#  Device tools: live pre-flight, command preview, rollback, flash cleanup
+# ---------------------------------------------------------------------------
+_MONTH_RE = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+
+
+def list_flash_images(conn: Any, host: str) -> List[Dict[str, Any]]:
+    output = orch._sh(conn, "dir flash:", 120, host)
+    images: List[Dict[str, Any]] = []
+    for line in (output or "").splitlines():
+        name = re.search(r"(\S+\.bin)\s*$", line, re.I)
+        size = re.search(r"(\d[\d,]*)\s+" + _MONTH_RE + r"\s+\d{1,2}\s+\d{4}", line, re.I)
+        if name and size:
+            images.append({"name": name.group(1),
+                           "size": int(size.group(1).replace(",", ""))})
+    return images
+
+
+def running_image(conn: Any, host: str) -> str:
+    output = orch._sh(conn, "show version", 120, host)
+    match = re.search(r'System image file is\s+"?flash:/([^"\s]+)"?', output or "", re.I)
+    return match.group(1) if match else ""
+
+
+def planned_commands(model: str, version: str, fw_file: str,
+                     members: int = 1, method: str = "scp") -> List[str]:
+    """Exactly what a run would send to this device."""
+    if not fw_file:
+        return []
+    commands: List[str] = []
+    if method == "tftp":
+        commands.append("copy tftp://<console-ip>/%s flash:%s" % (fw_file, fw_file))
+    elif method == "ftp":
+        commands.append("copy ftp://<user>:<pass>@<console-ip>/%s flash:%s" % (fw_file, fw_file))
+    if orch.is_classic_ios(model):
+        if members > 1:
+            return commands + ["archive download-sw /overwrite /reload <url>"]
+        return commands + [
+            "verify /md5 flash:%s" % fw_file,
+            "no boot system",
+            "boot system flash:%s" % fw_file,
+            "write memory",
+            "reload",
+        ]
+    syntax = orch.classify_install_syntax(orch._ver_tuple(version))
+    commands.append("install add file flash:%s" % fw_file)
+    commands.extend(orch.build_activate_cmds(fw_file, syntax))
+    commands.extend(["install commit", "reload"])
+    return commands
+
+
+def _one_device(payload: Dict[str, Any]) -> Any:
+    devices = devices_from_payload(payload)
+    if len(devices) != 1:
+        raise ApiError(400, "exactly one device is required")
+    return devices[0]
+
+
+def _open_device(dev: Any, payload: Dict[str, Any]) -> Any:
+    user, pw, enable = credentials_from(payload)
+    if not user or not pw:
+        raise ApiError(400, "SSH username and password are required")
+    return orch.do_connect(dev.ip, dev.hostname, user, pw, enable)
+
+
+def live_preflight(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Read-only per-device check: model, image, space and planned commands."""
+    devices = devices_from_payload(payload)
+    if not devices:
+        raise ApiError(400, "no devices selected")
+    user, pw, enable = credentials_from(payload)
+    if not user or not pw:
+        raise ApiError(400, "SSH username and password are required")
+    apply_base()
+    orch.load_model_catalogue()
+    orch.refresh_firmware_sizes()
+    method = str(payload.get("method") or SETTINGS.get("method") or "scp").lower()
+
+    rows: List[Dict[str, Any]] = []
+    for dev in devices:
+        row = {"hostname": dev.hostname, "ip": dev.ip, "model": "", "version": "",
+               "target": "", "image": "", "image_present": False,
+               "free_bytes": None, "needed_bytes": None, "space_ok": None,
+               "platform": "", "members": 1, "commands": [], "problems": []}
+        conn = None
+        try:
+            conn = orch.do_connect(dev.ip, dev.hostname, user, pw, enable)
+            version_out = orch._sh(conn, "show version", 120, dev.hostname)
+            row["model"] = orch.parse_model(version_out) or dev.model_hint
+            row["version"] = orch.parse_running_version(version_out)
+            fw, target = orch.pick_firmware(row["model"])
+            row["image"], row["target"] = fw, target
+            if not fw:
+                row["problems"].append("no image mapped for this model")
+            else:
+                row["image_present"] = (base_path() / "firmware" / fw).is_file()
+                if not row["image_present"]:
+                    row["problems"].append("image not in the firmware folder")
+                row["problems"].extend(
+                    orch.image_compatibility_problems(row["model"], fw, target))
+            classic = orch.is_classic_ios(row["model"])
+            row["platform"] = "classic" if classic else "iosxe"
+            members = orch.parse_stack_members(
+                orch._sh(conn, "show switch", 60, dev.hostname))
+            row["members"] = max(1, members)
+
+            free = orch.parse_free_bytes(orch._sh(conn, "dir flash:", 120, dev.hostname))
+            row["free_bytes"] = free
+            size = orch.FIRMWARE_SIZES.get(fw, 0)
+            if classic:
+                need = max(orch.CLASSIC_MIN_FREE_BYTES,
+                           (size + orch.CLASSIC_HEADROOM_BYTES) if size
+                           else orch.CLASSIC_ASSUMED_IMAGE_BYTES)
+            else:
+                base_need = max(orch.MIN_FREE_BYTES,
+                                (size + orch.EXTRA_HEADROOM_BYTES) if size
+                                else orch.MIN_FREE_BYTES + orch.EXTRA_HEADROOM_BYTES)
+                need = base_need + orch.STACK_MEMBER_HEADROOM * (row["members"] - 1)
+            row["needed_bytes"] = need
+            if free is not None:
+                row["space_ok"] = free >= need
+                if not row["space_ok"]:
+                    row["problems"].append("insufficient flash space")
+            row["commands"] = planned_commands(row["model"], row["version"], fw,
+                                               row["members"], method)
+        except Exception as exc:
+            row["problems"].append("%s: %s" % (type(exc).__name__, exc))
+        finally:
+            orch._disconnect(conn)
+        rows.append(row)
+    add_event("INFO", "pre-flight read %d device(s)" % len(rows))
+    return {"devices": rows}
+
+
+def rollback_preview(payload: Dict[str, Any]) -> Dict[str, Any]:
+    dev = _one_device(payload)
+    apply_base()
+    conn = _open_device(dev, payload)
+    try:
+        version = orch.parse_running_version(
+            orch._sh(conn, "show version", 120, dev.hostname))
+        current = running_image(conn, dev.hostname)
+        images = list_flash_images(conn, dev.hostname)
+        for image in images:
+            image["running"] = image["name"] == current
+        classic = orch.is_classic_version(version)
+        others = [item for item in images if not item["running"]]
+        suggested = others[-1]["name"] if others else ""
+    finally:
+        orch._disconnect(conn)
+    return {"hostname": dev.hostname, "ip": dev.ip, "version": version,
+            "platform": "classic" if classic else "iosxe",
+            "running_image": current, "images": images, "suggested": suggested,
+            "can_rollback": bool(others) if classic else True}
+
+
+def rollback_device(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Put a device back on its previous image.
+
+    Classic IOS: point the BOOT variable at the chosen image and reload.
+    IOS-XE: install rollback to committed, then reload.
+    Always a dry run unless ``confirm`` is true.
+    """
+    dev = _one_device(payload)
+    confirm = bool(payload.get("confirm"))
+    image = str(payload.get("image") or "").strip()
+    apply_base()
+    conn = _open_device(dev, payload)
+    try:
+        version = orch.parse_running_version(
+            orch._sh(conn, "show version", 120, dev.hostname))
+        classic = orch.is_classic_version(version)
+        if classic:
+            if not image:
+                raise ApiError(400, "choose the image to roll back to")
+            available = {item["name"] for item in list_flash_images(conn, dev.hostname)}
+            if image not in available:
+                raise ApiError(400, "%s is not on flash" % image)
+            plan = ["no boot system", "boot system flash:%s" % image,
+                    "write memory", "reload"]
+        else:
+            plan = ["install rollback to committed", "reload"]
+        if not confirm:
+            return {"dry_run": True, "hostname": dev.hostname,
+                    "platform": "classic" if classic else "iosxe", "plan": plan}
+        outputs = []
+        for command in plan:
+            out, why = orch._send_long(conn, command, 900 if command == "reload" else 300,
+                                       dev.hostname)
+            outputs.append({"command": command, "why": why, "output": (out or "")[-300:]})
+            if why in ("dead", "shutdown"):
+                break
+    finally:
+        orch._disconnect(conn)
+    add_event("WARN", "rollback issued on %s (%s)" % (dev.hostname,
+                                                     "classic" if classic else "iosxe"))
+    return {"ok": True, "hostname": dev.hostname,
+            "platform": "classic" if classic else "iosxe", "outputs": outputs}
+
+
+def flash_preview(payload: Dict[str, Any]) -> Dict[str, Any]:
+    dev = _one_device(payload)
+    apply_base()
+    conn = _open_device(dev, payload)
+    try:
+        current = running_image(conn, dev.hostname)
+        boot = orch.classic_boot_image(conn, dev.hostname)
+        images = list_flash_images(conn, dev.hostname)
+        for image in images:
+            image["running"] = image["name"] == current
+            image["boot"] = image["name"] == boot
+            image["removable"] = not (image["running"] or image["boot"])
+    finally:
+        orch._disconnect(conn)
+    return {"hostname": dev.hostname, "ip": dev.ip, "running_image": current,
+            "boot_image": boot, "images": images}
+
+
+def flash_clean(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Delete the named images from flash. The running and boot images are
+    never removed, and nothing happens without ``confirm``."""
+    dev = _one_device(payload)
+    names = [str(name) for name in (payload.get("images") or []) if name]
+    if not names:
+        raise ApiError(400, "no images selected")
+    confirm = bool(payload.get("confirm"))
+    apply_base()
+    conn = _open_device(dev, payload)
+    deleted: List[str] = []
+    refused: List[str] = []
+    try:
+        current = running_image(conn, dev.hostname)
+        boot = orch.classic_boot_image(conn, dev.hostname)
+        available = {item["name"] for item in list_flash_images(conn, dev.hostname)}
+        for name in names:
+            if name not in available or name in (current, boot):
+                refused.append(name)
+                continue
+            if not confirm:
+                continue
+            out, why = orch._send_long(conn, "delete /force flash:%s" % name, 120,
+                                       dev.hostname)
+            if why in ("dead", "shutdown"):
+                refused.append(name)
+                continue
+            deleted.append(name)
+    finally:
+        orch._disconnect(conn)
+    if not confirm:
+        return {"dry_run": True, "hostname": dev.hostname, "would_delete": names,
+                "refused": refused}
+    if deleted:
+        add_event("WARN", "flash cleanup on %s: removed %s"
+                  % (dev.hostname, ", ".join(deleted)))
+    return {"ok": True, "hostname": dev.hostname, "deleted": deleted,
+            "refused": refused}
+
+
+def add_device_to_location(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Append one switch to an existing location file (a .bak is kept)."""
+    location = str(payload.get("location") or "").strip()
+    host = str(payload.get("hostname") or "").strip()
+    ip = str(payload.get("ip") or "").strip()
+    if not location or not host or not ip:
+        raise ApiError(400, "location, hostname and ip are required")
+    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+        raise ApiError(400, "invalid IPv4 address")
+    if re.search(r"\s", host):
+        raise ApiError(400, "hostname must not contain spaces")
+    path = base_path() / "locations" / (location + ".txt")
+    if not path.is_file():
+        raise ApiError(404, "location file %s does not exist" % path.name)
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    for line in lines:
+        parsed = orch.parse_inventory_line(line)
+        if parsed and (parsed[0].lower() == host.lower() or parsed[1] == ip):
+            return {"added": False, "reason": "%s already in %s" % (host, location),
+                    "devices": [{"hostname": p[0], "ip": p[1]}
+                                for p in (orch.parse_inventory_line(item) for item in lines) if p]}
+    try:
+        backup = path.with_suffix(".txt.bak")
+        backup.write_text(path.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+    except Exception:
+        pass
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("%s=%s\n" % (host, ip))
+    add_event("INFO", "device %s (%s) added to %s" % (host, ip, location))
+    devices = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        parsed = orch.parse_inventory_line(line)
+        if parsed:
+            devices.append({"hostname": parsed[0], "ip": parsed[1]})
+    return {"added": True, "location": location, "devices": devices}
+
+
 def rollout_rows(location: str) -> Dict[str, Any]:
     devices = orch.load_location_devices(location)
     stored = read_rollout().get(location, {})
@@ -1569,6 +1864,27 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/preflight":
             self._send_json(200, preflight_report(self._body()))
+            return
+        if path == "/api/preflight/live":
+            self._send_json(200, live_preflight(self._body()))
+            return
+        if path == "/api/rollback/preview":
+            self._send_json(200, rollback_preview(self._body()))
+            return
+        if path == "/api/rollback":
+            self._send_json(200, rollback_device(self._body()))
+            return
+        if path == "/api/flash/preview":
+            self._send_json(200, flash_preview(self._body()))
+            return
+        if path == "/api/flash/clean":
+            self._send_json(200, flash_clean(self._body()))
+            return
+        if path.startswith("/api/locations/") and path.endswith("/devices"):
+            location = unquote(path[len("/api/locations/"):-len("/devices")])
+            body = self._body()
+            body["location"] = location
+            self._send_json(200, add_device_to_location(body))
             return
         if path == "/api/rollout":
             self._send_json(200, save_rollout_plan(self._body()))

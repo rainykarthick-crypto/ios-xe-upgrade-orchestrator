@@ -332,9 +332,13 @@ function renderFleet(devices, scanned) {
       <td class="mono">${esc(s.version || "—")}</td>
       <td class="mono">${esc(s.target || "—")}</td>
       <td>${status}</td>
-      <td><button class="btn btn-ghost btn-xs" data-upgrade="${esc(dev.hostname)}" data-ip="${esc(dev.ip)}">Upgrade</button></td>
+      <td class="actions">
+        <button class="btn btn-ghost btn-xs" data-upgrade="${esc(dev.hostname)}" data-ip="${esc(dev.ip)}">Upgrade</button>
+        <button class="btn btn-ghost btn-xs" data-tools="${esc(dev.hostname)}" data-ip="${esc(dev.ip)}">Tools</button>
+      </td>
     </tr>`;
   }).join("");
+  filterFleetRows();
 }
 
 async function scanFleet() {
@@ -417,8 +421,49 @@ async function loadDevicePicker() {
       `data-ip="${esc(dev.ip)}" data-loc="${esc(location)}"> ${esc(dev.hostname)} ` +
       `<span class="muted mono">${esc(dev.ip)}</span></label>`).join("");
     updateDevCount();
+    filterDevPicker();
   } catch (err) {
     box.innerHTML = `<span class="empty">${esc(err.message)}</span>`;
+  }
+}
+
+function filterFleetRows() {
+  const query = ($("#fleet-search").value || "").trim().toLowerCase();
+  $$("#fleet-body tr").forEach(row => {
+    if (row.classList.contains("empty")) return;
+    row.style.display = (!query || row.innerText.toLowerCase().includes(query)) ? "" : "none";
+  });
+}
+
+function filterDevPicker() {
+  const query = ($("#dev-search").value || "").trim().toLowerCase();
+  $$("#dev-list label").forEach(label => {
+    label.style.display = (!query || label.innerText.toLowerCase().includes(query)) ? "" : "none";
+  });
+}
+
+async function saveAddToLocation() {
+  const location = $("#dev-location").value;
+  const host = $("#add-host").value.trim();
+  const ip = $("#add-ip").value.trim();
+  if (!location || !host || !ip) {
+    toast("Choose a location, then enter hostname and IP", "warn");
+    return;
+  }
+  try {
+    const d = await api("/api/locations/" + encodeURIComponent(location) + "/devices",
+                        { body: { hostname: host, ip } });
+    if (!d.added) {
+      toast(d.reason || "device not added", "warn");
+      return;
+    }
+    toast(host + " saved to " + location, "ok");
+    $("#add-host").value = "";
+    $("#add-ip").value = "";
+    await loadLocations();
+    await loadDevicePicker();
+  } catch (err) {
+    toast("Add failed: " + err.message, "bad");
   }
 }
 
@@ -1473,6 +1518,126 @@ function exportMapSvg() {
 }
 
 /* ------------------------------------------------------------------ */
+/*  device tools (per switch)                                          */
+/* ------------------------------------------------------------------ */
+function toolDevice() {
+  return state.tool
+    ? { hostname: state.tool.hostname, ip: state.tool.ip, location: state.tool.location }
+    : {};
+}
+
+function toolBody(html) { $("#tool-body").innerHTML = html; }
+
+function mb(n) { return n == null ? "—" : (n / 1048576).toFixed(0) + " MB"; }
+
+function openDeviceTools(host, ip, location) {
+  state.tool = { hostname: host, ip, location };
+  openModal("Device tools - " + host,
+    '<div class="btn-row" style="margin-top:0">' +
+    '<button class="btn btn-primary" id="tool-check">Check image, space and commands</button>' +
+    '<button class="btn btn-ghost" id="tool-rollback">Rollback</button>' +
+    '<button class="btn btn-ghost" id="tool-clean">Clean flash</button>' +
+    '</div><div id="tool-body"><div class="hint">Choose an action.</div></div>');
+  $("#tool-check").addEventListener("click", toolCheck);
+  $("#tool-rollback").addEventListener("click", toolRollback);
+  $("#tool-clean").addEventListener("click", toolClean);
+}
+
+async function toolCheck() {
+  toolBody('<div class="hint">reading the switch…</div>');
+  try {
+    const d = await api("/api/preflight/live", { body: { devices: [toolDevice()] } });
+    const row = (d.devices || [])[0] || {};
+    const commands = (row.commands || []).map(step => esc(step)).join("\n");
+    const spaceTag = row.space_ok === false
+      ? '<span class="tag tag-bad">too little</span>'
+      : (row.space_ok ? '<span class="tag tag-ok">ok</span>' : "");
+    toolBody(
+      `<div class="run-line"><span class="muted">Model</span><span>${esc(row.model || "—")}</span></div>` +
+      `<div class="run-line"><span class="muted">Version</span><span class="mono">${esc(row.version || "—")}</span></div>` +
+      `<div class="run-line"><span class="muted">Target</span><span class="mono">${esc(row.target || "—")}</span></div>` +
+      `<div class="run-line"><span class="muted">Image</span><span class="mono">${esc(row.image || "—")}</span> ` +
+        `${row.image_present ? '<span class="tag tag-ok">on disk</span>' : '<span class="tag tag-bad">missing</span>'}</div>` +
+      `<div class="run-line"><span class="muted">Flash</span><span>${mb(row.free_bytes)} free · ${mb(row.needed_bytes)} needed</span> ${spaceTag}</div>` +
+      `<div class="run-line"><span class="muted">Platform</span><span>${esc(row.platform || "—")} · ${row.members || 1} member(s)</span></div>` +
+      ((row.problems || []).length
+        ? `<div class="pf-bad" style="margin-top:8px">${esc(row.problems.join("; "))}</div>` : "") +
+      `<div class="hint" style="margin-top:10px">Commands this run would send</div>` +
+      `<pre class="diff">${commands || "—"}</pre>`);
+  } catch (err) {
+    toolBody(`<div class="pf-bad">${esc(err.message)}</div>`);
+  }
+}
+
+async function toolRollback() {
+  toolBody('<div class="hint">reading flash…</div>');
+  try {
+    const d = await api("/api/rollback/preview", { body: { devices: [toolDevice()] } });
+    if (!(d.images || []).length) {
+      toolBody('<div class="pf-bad">No .bin images on flash.</div>');
+      return;
+    }
+    const options = d.images.map(image =>
+      `<label class="check"><input type="radio" name="rb-image" value="${esc(image.name)}" ` +
+      `${image.running ? "disabled" : ""} ${image.name === d.suggested ? "checked" : ""}> ` +
+      `<span class="mono">${esc(image.name)}</span> ` +
+      `<span class="muted">${(image.size / 1048576).toFixed(0)} MB${image.running ? " · running" : ""}</span></label>`).join("");
+    toolBody(`<div class="hint">Running <span class="mono">${esc(d.running_image || "—")}</span> · ${esc(d.platform)}</div>` +
+      options +
+      '<p class="hint">Classic IOS reboots onto the chosen image; IOS-XE runs install rollback to committed and reloads.</p>');
+    $("#modal-foot").innerHTML = '<button class="btn btn-danger" id="tool-rb-go">Roll back</button>';
+    $("#tool-rb-go").addEventListener("click", async () => {
+      const picked = document.querySelector('input[name="rb-image"]:checked');
+      if (!picked) { toast("Choose an image", "warn"); return; }
+      if (!confirm("Roll " + d.hostname + " back to " + picked.value + "? The switch will reload.")) return;
+      try {
+        const result = await api("/api/rollback",
+          { body: { devices: [toolDevice()], image: picked.value, confirm: true } });
+        toast("Rollback issued on " + d.hostname, "warn");
+        toolBody(`<pre class="diff">${esc((result.outputs || []).map(item => item.command).join("\n"))}</pre>`);
+      } catch (err) {
+        toast("Rollback failed: " + err.message, "bad");
+      }
+    });
+  } catch (err) {
+    toolBody(`<div class="pf-bad">${esc(err.message)}</div>`);
+  }
+}
+
+async function toolClean() {
+  toolBody('<div class="hint">reading flash…</div>');
+  try {
+    const d = await api("/api/flash/preview", { body: { devices: [toolDevice()] } });
+    if (!(d.images || []).length) {
+      toolBody('<div class="pf-bad">No .bin images on flash.</div>');
+      return;
+    }
+    const rows = d.images.map(image =>
+      `<label class="check"><input type="checkbox" class="clean-pick" value="${esc(image.name)}" ` +
+      `${image.removable ? "" : "disabled"}> <span class="mono">${esc(image.name)}</span> ` +
+      `<span class="muted">${(image.size / 1048576).toFixed(0)} MB` +
+      `${image.running ? " · running" : ""}${image.boot ? " · boot" : ""}</span></label>`).join("");
+    toolBody('<div class="hint">The running and boot images cannot be removed.</div>' + rows);
+    $("#modal-foot").innerHTML = '<button class="btn btn-danger" id="tool-clean-go">Delete selected</button>';
+    $("#tool-clean-go").addEventListener("click", async () => {
+      const names = $$("#tool-body input.clean-pick:checked").map(box => box.value);
+      if (!names.length) { toast("Select images first", "warn"); return; }
+      if (!confirm("Delete " + names.length + " image(s) from " + d.hostname + "?")) return;
+      try {
+        const result = await api("/api/flash/clean",
+          { body: { devices: [toolDevice()], images: names, confirm: true } });
+        toast("Deleted " + (result.deleted || []).length + " image(s)", "warn");
+        toolClean();
+      } catch (err) {
+        toast("Clean failed: " + err.message, "bad");
+      }
+    });
+  } catch (err) {
+    toolBody(`<div class="pf-bad">${esc(err.message)}</div>`);
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /*  wiring                                                             */
 /* ------------------------------------------------------------------ */
 function wire() {
@@ -1481,7 +1646,17 @@ function wire() {
   $("#fleet-location").addEventListener("change", loadFleet);
   $("#fleet-scan").addEventListener("click", scanFleet);
 
+  $("#fleet-search").addEventListener("input", filterFleetRows);
+  $("#dev-search").addEventListener("input", filterDevPicker);
+  $("#add-to-location").addEventListener("click", saveAddToLocation);
+
   $("#fleet-body").addEventListener("click", ev => {
+    const tools = ev.target.closest("button[data-tools]");
+    if (tools) {
+      openDeviceTools(tools.dataset.tools, tools.dataset.ip,
+                      $("#fleet-location").value || "");
+      return;
+    }
     const btn = ev.target.closest("button[data-upgrade]");
     if (!btn) return;
     state.pendingDevice = {

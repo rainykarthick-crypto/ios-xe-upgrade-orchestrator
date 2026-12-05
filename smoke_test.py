@@ -171,8 +171,11 @@ class Sim:
                 return ("Directory of flash:/\n\n  123  -rw-  %d  Nov 29 2026 "
                         "10:00:00  %s\n\n" % (self.files[name], name)) if name in self.files \
                     else "% Error opening flash:/%s\n" % name
-            return ("Directory of flash:/\n\n  ...\n\n128000000 bytes total "
-                    "(%d bytes free)\n" % self.free)
+            listing = "\n".join(
+                "  %d  -rw-  %d  Nov 29 2026 10:00:00  %s" % (index + 1, size, name)
+                for index, (name, size) in enumerate(self.files.items()))
+            return ("Directory of flash:/\n\n%s\n\n128000000 bytes total "
+                    "(%d bytes free)\n" % (listing, self.free))
         if low.startswith("verify /md5"):
             name = c.split("flash:", 1)[1].strip()
             digest = self.md5.get(name)
@@ -247,6 +250,14 @@ class Sim:
             self.versions[dest] = orch.CLASSIC_TARGET_VERSION
             return ("Accessing ftp://%s/%s...\n[OK]\n\n%d bytes copied in 1.0 secs\n"
                     % (hostport, fname, len(data)))
+        if low.startswith("delete /force flash:"):
+            name = c.split("flash:", 1)[1].strip()
+            self.files.pop(name, None)
+            self.md5.pop(name, None)
+            self.versions.pop(name, None)
+            return "Delete filename [%s]? \nDelete flash:%s? [confirm]" % (name, name)
+        if low.startswith("install rollback"):
+            return "Rollback to committed successful\n"
         if low == "write memory":
             return "Building configuration...\n[OK]\n"
         if low == "reload":
@@ -442,7 +453,8 @@ def check_navigation() -> str:
     used = set(re.findall(r'\$\("#([A-Za-z0-9_-]+)"\)', js_text))
     present = set(re.findall(r'id="([A-Za-z0-9_-]+)"', html))
     # ids the page creates on the fly inside a modal
-    dynamic = {"restore-go", "import-apply"}
+    dynamic = {"restore-go", "import-apply", "tool-body", "tool-check",
+               "tool-rollback", "tool-clean", "tool-rb-go", "tool-clean-go"}
     missing = sorted(used - present - dynamic)
     if missing:
         return "app.js references missing ids: %s" % ", ".join(missing)
@@ -1019,6 +1031,79 @@ def check_device_selection() -> str:
     return True
 
 
+def check_add_device() -> str:
+    code, d = jpost("/api/locations/Smoke/devices",
+                    {"hostname": "SMOKE-ADDED", "ip": "192.0.2.98"})
+    if code != 200 or not d.get("added"):
+        return d.get("error", "add failed")
+    listing = jget("/api/locations/Smoke")
+    if not any(dev["hostname"] == "SMOKE-ADDED" for dev in listing.get("devices", [])):
+        return "device not present in the location"
+    code, duplicate = jpost("/api/locations/Smoke/devices",
+                            {"hostname": "SMOKE-ADDED", "ip": "192.0.2.98"})
+    if code != 200 or duplicate.get("added"):
+        return "duplicate device was accepted"
+    return True
+
+
+def check_live_preflight() -> str:
+    code, d = jpost("/api/preflight/live", {
+        "devices": [{"hostname": "SMOKE-SW1", "ip": "192.0.2.31", "location": "Smoke"}]})
+    if code != 200:
+        return d.get("error", "live pre-flight failed")
+    row = (d.get("devices") or [{}])[0]
+    if row.get("model") != "WS-C2960X-24TS-L":
+        return "model %r" % row.get("model")
+    if not row.get("image_present"):
+        return "firmware image not seen on disk"
+    if row.get("space_ok") is not True:
+        return "space check %r" % row.get("space_ok")
+    commands = row.get("commands") or []
+    if "no boot system" not in commands or "write memory" not in commands:
+        return "planned commands incomplete"
+    return True
+
+
+def check_rollback_and_clean() -> str:
+    device = {"hostname": "SMOKE-SW1", "ip": "192.0.2.31", "location": "Smoke"}
+    code, prev = jpost("/api/rollback/preview", {"devices": [device]})
+    if code != 200:
+        return prev.get("error", "rollback preview failed")
+    if prev.get("platform") != "classic":
+        return "platform %r" % prev.get("platform")
+    if len(prev.get("images") or []) < 2:
+        return "expected two images on flash"
+    image = prev.get("suggested")
+    if not image or not prev.get("can_rollback"):
+        return "no rollback image available"
+    code, dry = jpost("/api/rollback", {"devices": [device], "image": image})
+    if code != 200 or not dry.get("dry_run"):
+        return "rollback dry run failed"
+    if "boot system flash:%s" % image not in (dry.get("plan") or []):
+        return "rollback plan missing boot change"
+
+    code, flash = jpost("/api/flash/preview", {"devices": [device]})
+    if code != 200:
+        return flash.get("error", "flash preview failed")
+    removable = [item for item in flash.get("images", []) if item.get("removable")]
+    if not removable:
+        return "no removable image reported"
+    name = removable[0]["name"]
+
+    code, dry_clean = jpost("/api/flash/clean", {"devices": [device], "images": [name]})
+    if code != 200 or not dry_clean.get("dry_run"):
+        return "flash clean dry run failed"
+
+    code, cleaned = jpost("/api/flash/clean",
+                          {"devices": [device], "images": [name], "confirm": True})
+    if code != 200 or name not in (cleaned.get("deleted") or []):
+        return "flash delete failed"
+    code, after = jpost("/api/flash/preview", {"devices": [device]})
+    if any(item["name"] == name for item in after.get("images", [])):
+        return "image still present after delete"
+    return True
+
+
 def check_backup_layout() -> str:
     root = TMP / "backups"
     pre = list(root.glob("Smoke/192.0.2.31/*_pre.cfg"))
@@ -1113,6 +1198,9 @@ check("upgrade run - FTP pull", check_run_ftp)
 check("run only the selected devices", check_device_selection)
 check("staged order: access before core", check_wave_order)
 check("backups stored by location and IP", check_backup_layout)
+check("add a device to a location file", check_add_device)
+check("live pre-check: image, space, commands", check_live_preflight)
+check("rollback preview and flash cleanup", check_rollback_and_clean)
 check("summary and live device state", check_summary)
 check("config backup diff and restore", check_config_tools)
 check("activity log stream", check_logs)
