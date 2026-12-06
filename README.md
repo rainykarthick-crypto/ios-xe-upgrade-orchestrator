@@ -26,6 +26,8 @@ created next to the executable on first run.
 **Transfers**
 - SCP push over a session tuned for bulk transfer, with the partial image
   wiped before every attempt; pscp and SFTP are fallbacks
+- The switch's own SSH window is widened for the run (`ip ssh bulk-mode
+  window-size` on IOS-XE, `ip ssh window-size` on classic), then reverted
 - Built-in TFTP server (RFC 1350, read-only)
 - Built-in FTP server (passive mode, read-only)
 - SCP collector that receives images and configs pushed from a switch
@@ -48,6 +50,8 @@ created next to the executable on first run.
 
 **Change control**
 - Rollout order: access switches first, distribution, core last
+- One switch reloads at a time by default, so a parent reboot never takes
+  downstream switches offline mid-run; raise it on the Transfers page
 - Manual tier override per device, saved per location
 - Optional change-ticket requirement
 - Optional webhook notification (counts only by default)

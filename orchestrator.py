@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.4.3"
+VERSION = "1.5.0"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -266,6 +266,20 @@ NON_RETRYABLE_PREFIXES = (
 # ===========================================================================
 TRANSFER_SLOTS = 5
 INSTALL_WORKERS = 10
+# One switch reloads at a time by default: reloading two ends of the same
+# link (or a parent while its children are still upgrading) is what makes
+# downstream switches go unreachable in the middle of a run.
+MAX_CONCURRENT_REBOOTS = 1
+REBOOT_GATE: Optional[threading.Semaphore] = None
+
+
+def _reboot_gate() -> threading.Semaphore:
+    global REBOOT_GATE
+    limit = max(1, int(MAX_CONCURRENT_REBOOTS))
+    if REBOOT_GATE is None or getattr(REBOOT_GATE, "_limit", None) != limit:
+        REBOOT_GATE = threading.Semaphore(limit)
+        REBOOT_GATE._limit = limit  # type: ignore[attr-defined]
+    return REBOOT_GATE
 MAX_SAFE_SSH_SESSIONS = 15
 LARGE_MODEL_PARALLEL = 3
 SERIAL_TRANSFER_LARGE_MODELS = True          # C9300/C9500 run in their own slower phase
@@ -356,6 +370,7 @@ DRIFT_NOISE_PREFIXES = (
     "!", "Current configuration", "Building configuration",
     "exec-timeout", "ip scp server enable", "ip http server",
     "ip http secure-server", "tftp-server", "no ip http",
+    "ip ssh bulk-mode", "ip ssh window-size", "ip tcp window-size",
     "ip ssh server algorithm", "ip ssh server algorithm kex",
     "boot system flash:packages.conf", "no boot system",
 )
@@ -1658,6 +1673,52 @@ def cheap_crypto(conn: Any, host: str, version: str = "") -> None:
                       cipher=CHEAP_CIPHER, mac=CHEAP_MAC)
 
 
+SSH_BULK_WINDOW = 131072
+SSH_LEGACY_WINDOW = 65535
+
+
+def ssh_bulk_tuning(conn: Any, host: str, version: str = "") -> bool:
+    """Widen the SSH transfer window (same tiers as the reference script).
+
+    Without this the window stays small, and a 25 MB image crawls at a few
+    KB/s on the switches with weak CPUs (2960X, 9200L).
+    """
+    ver = _ver_tuple(version)
+    if ver >= (17, 6):
+        candidates = [
+            (["ip ssh bulk-mode window-size %d" % SSH_BULK_WINDOW],
+             "ip ssh bulk-mode", ["no ip ssh bulk-mode"]),
+            (["ip ssh bulk-mode %d" % SSH_BULK_WINDOW],
+             "ip ssh bulk-mode", ["no ip ssh bulk-mode"]),
+            (["ip ssh bulk-mode"], "ip ssh bulk-mode", ["no ip ssh bulk-mode"]),
+        ]
+    elif ver >= (17, 2):
+        candidates = [
+            (["ip ssh bulk-mode %d" % SSH_BULK_WINDOW],
+             "ip ssh bulk-mode", ["no ip ssh bulk-mode"]),
+            (["ip ssh bulk-mode"], "ip ssh bulk-mode", ["no ip ssh bulk-mode"]),
+        ]
+    else:
+        candidates = [
+            (["ip ssh window-size %d" % SSH_LEGACY_WINDOW],
+             "ip ssh window-size", ["no ip ssh window-size"]),
+            (["ip tcp window-size %d" % SSH_LEGACY_WINDOW],
+             "ip tcp window-size", ["no ip tcp window-size"]),
+        ]
+    for cmds, marker, revert in candidates:
+        _send_long(conn, "configure terminal", 30, host, answer_confirm=False)
+        for cmd in cmds:
+            _send_long(conn, cmd, 30, host, answer_confirm=False)
+        _send_long(conn, "end", 30, host, answer_confirm=False)
+        check = _sh(conn, "show running-config | include %s" % marker, 30, host)
+        if marker in (check or ""):
+            track_temp_change(host, "ssh_bulk", applied=list(cmds), revert=list(revert))
+            dev_log(host, "OK", "ssh window tuning: %s" % ", ".join(cmds))
+            return True
+    dev_log(host, "INFO", "ssh window tuning not supported on %s" % (version or "?"))
+    return False
+
+
 def revert_temp_config(conn: Any, host: str) -> Tuple[int, int]:
     """Undo every temporary change for *host*.  Returns (ok_count, fail_count).
 
@@ -1711,6 +1772,11 @@ def revert_temp_config(conn: Any, host: str) -> Tuple[int, int]:
                 good = _do(["configure terminal", "line vty 0 15",
                             "exec-timeout %s" % original, "end"])
                 (ok, fail) = (ok + 1, fail) if good else (ok, fail + 1)
+            elif ctype == "ssh_bulk":
+                cmds = details.get("revert") or []
+                if cmds:
+                    good = _do(["configure terminal"] + list(cmds) + ["end"])
+                    (ok, fail) = (ok + 1, fail) if good else (ok, fail + 1)
             elif ctype == "ssh_tune":
                 good = _do(["configure terminal", "no ip ssh server algorithm mac hmac-sha1",
                             "no ip ssh server algorithm kex diffie-hellman-group-exchange-sha1",
@@ -3234,7 +3300,7 @@ def _bulk_client(ip: str, user: str, pw: str, port: int = 22) -> Any:
     if transport is not None:
         transport.set_keepalive(30)
         try:
-            transport.default_window_size = 4 * 1024 * 1024
+            transport.default_window_size = 8 * 1024 * 1024
             transport.default_max_packet_size = 32768
         except Exception:
             pass
@@ -4383,6 +4449,7 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
 
         ssh_tune(conn, host, dev.model)
         cheap_crypto(conn, host, dev.start_version)
+        ssh_bulk_tuning(conn, host, dev.start_version)
         if _ver_tuple(dev.start_version) != (0, 0, 0):
             result["syntax"] = classify_install_syntax(_ver_tuple(dev.start_version))
 
@@ -4483,6 +4550,7 @@ def install_worker(dev: Device, user: str, pw: str, transfer_result: Dict[str, A
     host = dev_key(dev)
     detail: Dict[str, Any] = {"hostname": host, "location": location_name, "state": ""}
     conn = None
+    gate_held = False
     try:
         if SHUTDOWN_REQ.is_set():
             return (False, dev, "shutdown requested", round(time.time() - started, 1), detail)
@@ -4525,6 +4593,16 @@ def install_worker(dev: Device, user: str, pw: str, transfer_result: Dict[str, A
                 _disconnect(conn)
                 return (False, dev, msg, round(time.time() - started, 1), detail)
             dev_log(host, "OK", msg)
+
+        # Only one switch reloads at a time (configurable).  Transfers keep
+        # running in parallel; this gate covers the install and the reboot.
+        gate = _reboot_gate()
+        set_phase(host, "QUEUE", "waiting for a reload slot")
+        while not gate.acquire(timeout=5):
+            if SHUTDOWN_REQ.is_set():
+                return (False, dev, "shutdown requested",
+                        round(time.time() - started, 1), detail)
+        gate_held = True
 
         if (transfer_result.get("pre") or {}).get("platform") == "classic":
             set_phase(host, "INSTALL", "classic IOS bundle upgrade")
@@ -4590,6 +4668,8 @@ def install_worker(dev: Device, user: str, pw: str, transfer_result: Dict[str, A
         return (False, dev, message, round(time.time() - started, 1), detail)
     finally:
         _disconnect(conn)
+        if gate_held:
+            gate.release()
 
 
 # ===========================================================================
@@ -6139,6 +6219,31 @@ def run_validation(verbose: bool = True) -> int:
     def t_tftp_error_line() -> bool:
         return "for candidate in reversed" in inspect.getsource(_tftp_copy)
 
+    def t_ssh_bulk_tiers() -> bool:
+        src = inspect.getsource(ssh_bulk_tuning)
+        return ("bulk-mode window-size" in src and "ip ssh window-size" in src
+                and "ip tcp window-size" in src)
+
+    def t_ssh_bulk_revert() -> bool:
+        return '"ssh_bulk"' in inspect.getsource(revert_temp_config)
+
+    def t_reboot_gate_limit() -> bool:
+        global MAX_CONCURRENT_REBOOTS, REBOOT_GATE
+        saved = (MAX_CONCURRENT_REBOOTS, REBOOT_GATE)
+        try:
+            MAX_CONCURRENT_REBOOTS = 1
+            REBOOT_GATE = None
+            gate = _reboot_gate()
+            first = gate.acquire(blocking=False)
+            second = gate.acquire(blocking=False)
+            gate.release()
+            return bool(first) and not second
+        finally:
+            MAX_CONCURRENT_REBOOTS, REBOOT_GATE = saved
+
+    add("ssh bulk tuning tiers", t_ssh_bulk_tiers)
+    add("ssh bulk revert", t_ssh_bulk_revert)
+    add("reboot gate holds one slot", t_reboot_gate_limit)
     add("state keys per duplicate", t_state_keys_unique)
     add("drift ignores config headers", t_drift_ignores_headers)
     add("tftp reports the error line", t_tftp_error_line)
