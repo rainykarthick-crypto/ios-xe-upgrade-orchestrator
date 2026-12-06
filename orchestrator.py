@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.8.3"
+VERSION = "1.8.4"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -296,6 +296,8 @@ TRANSFER_RETRY_ATTEMPTS = 3
 TRANSFER_RETRY_DELAY_SEC = 30
 VERIFY_TRANSFER_HASH = True
 FIRMWARE_RECHECK_BEFORE_TRANSFER = True
+# A switch already running the target does not need the image or a reload.
+SKIP_ON_TARGET = True
 SCP_STALL_TIMEOUT = 600
 SCP_SIZE_CHECK_INTERVAL = 90
 
@@ -2555,6 +2557,12 @@ def precheck_device(conn: Any, host: str, ip: str = "") -> Dict[str, Any]:
             info["error"] = "unsupported model: %s (no firmware mapping)" % info["model"]
             return info
 
+        if versions_match(info["version"], target):
+            # Nothing to do: do not even judge flash space or boot mode.
+            info["on_target"] = True
+            info["ok"] = True
+            return info
+
         if is_classic_ios(info["model"]):
             return precheck_classic_device(conn, host, info)
 
@@ -4513,10 +4521,6 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
                           error=result["error"])
             _disconnect(conn)
             return result
-        set_phase(host, "SERVICE-LOCKS", "disabling mgmt services")
-        apply_service_locks(conn, host)
-        apply_exec_timeout(conn, host)
-
         set_phase(host, "PRE-CHECK", "reading inventory")
         pre = precheck_device(conn, host, dev.ip)
         result["pre"] = pre
@@ -4543,6 +4547,25 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
             dev_log(host, "ERROR", "precheck failed: %s" % result["error"])
             _disconnect(conn)
             return result
+
+        if SKIP_ON_TARGET and (pre.get("on_target")
+                               or versions_match(dev.start_version, dev.target)):
+            dev_log(host, "OK", "already on %s; no transfer and no reload"
+                    % dev.target)
+            set_phase(host, "DONE", "already on target · skipped")
+            update_record(host, status="DONE", stage="VERIFIED",
+                          post_version=dev.start_version, verify_pending=False)
+            result.update({"ok": True, "already_on_target": True,
+                           "target": dev.target, "model": dev.model,
+                           "fw_file": dev.fw_file,
+                           "duration": round(time.time() - started, 1)})
+            return result
+
+        # Only a switch that really needs the image gets the temporary
+        # service locks and SSH tuning.
+        set_phase(host, "SERVICE-LOCKS", "disabling mgmt services")
+        apply_service_locks(conn, host)
+        apply_exec_timeout(conn, host)
 
         ssh_tune(conn, host, dev.model)
         cheap_crypto(conn, host, dev.start_version)
@@ -5052,6 +5075,10 @@ def _run_transfer_phase(devices: List[Device], ctx: RunCtx, workers: int,
                     continue
                 if tres.get("dry_run"):
                     results.append((True, dev, "", tres.get("duration", 0.0), {"dry_run": True}))
+                    continue
+                if tres.get("already_on_target"):
+                    results.append((True, dev, "", tres.get("duration", 0.0),
+                                    {"already_on_target": True}))
                     continue
                 completed.append((dev, tres))
             if SHUTDOWN_REQ.is_set() and not done:
@@ -6098,9 +6125,10 @@ def run_validation(verbose: bool = True) -> int:
     def t_verify_no_temp() -> bool:
         return "on-target" in inspect.getsource(verify_no_temp_changes)
 
-    def t_locks_before_precheck() -> bool:
+    def t_locks_after_on_target() -> bool:
         src = inspect.getsource(transfer_worker)
-        return src.index("apply_service_locks") < src.index("precheck_device")
+        return (src.index("already on") < src.index("apply_service_locks")
+                < src.index("transfer_firmware"))
 
     def t_no_per_location_state() -> bool:
         return "load_state_for_recovery" not in inspect.getsource(run_location)
@@ -6257,7 +6285,7 @@ def run_validation(verbose: bool = True) -> int:
     add("apply_service_locks", t_apply_service_locks)
     add("revert handles services", t_revert_services)
     add("verify_no_temp_changes", t_verify_no_temp)
-    add("locks before precheck", t_locks_before_precheck)
+    add("locks only when an upgrade is needed", t_locks_after_on_target)
     add("run_location no per-loc", t_no_per_location_state)
     add("pscp reader thread", t_pscp_reader_thread)
     add("keepalive get_transport", t_keepalive)

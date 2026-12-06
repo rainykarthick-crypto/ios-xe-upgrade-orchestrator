@@ -730,6 +730,38 @@ def check_summary() -> str:
     return True
 
 
+def check_skip_on_target() -> str:
+    """A switch already on the target must not be transferred or reloaded."""
+    calls = {"n": 0}
+    real = orch.transfer_firmware
+
+    def _must_not_run(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        calls["n"] += 1
+        return {"ok": False, "error": "transfer must not run for an on-target switch"}
+
+    orch.transfer_firmware = _must_not_run
+    try:
+        code, d = jpost("/api/run", {"locations": ["Smoke"], "method": "scp",
+                                     "dry_run": False, "verify_hash": True})
+        if code != 200:
+            return d.get("error", "run failed to start")
+        if not wait_run():
+            return "on-target run did not finish"
+    finally:
+        orch.transfer_firmware = real
+    if calls["n"]:
+        return "on-target switch was sent to transfer"
+    state = jget("/api/state")
+    rec = next((r for r in state["records"] if r["hostname"] == "SMOKE-SW1"), None)
+    if not rec:
+        return "no record for SMOKE-SW1"
+    if rec["status"] != "DONE":
+        return "status %s: %s" % (rec["status"], rec["error"])
+    if rec.get("stage") != "VERIFIED":
+        return "stage %s, expected VERIFIED" % rec.get("stage")
+    return True
+
+
 def check_logs() -> str:
     d = jget("/api/logs?since=0")
     if not d.get("events"):
@@ -1516,6 +1548,7 @@ check("rollback preview and flash cleanup", check_rollback_and_clean)
 check("scp push client delivers a file", check_scp_push_client)
 check("duplicate hostnames stay separate", check_duplicate_hostnames)
 check("summary and live device state", check_summary)
+check("on-target switch is skipped", check_skip_on_target)
 check("config backup diff and restore", check_config_tools)
 check("activity log stream", check_logs)
 check("API token enforcement", check_auth_token)

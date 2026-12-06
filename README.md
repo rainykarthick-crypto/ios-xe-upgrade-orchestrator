@@ -19,6 +19,8 @@ created next to the executable on first run.
 - Stacked 2960X through `archive download-sw` over TFTP/FTP
 - State-driven install loop, no fixed sleeps; one command per poll
 - MD5 verification, post-reboot version check, config drift detection
+- A switch already running the target is marked VERIFIED and skipped: no image
+  transfer, no reload
 - Per-device retry limits and a fleet abort gate
 - Upgrade a whole location, a chosen subset of devices, or a single switch
   added by hand; Fleet has a one-click Upgrade button per row
