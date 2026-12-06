@@ -552,12 +552,13 @@ select option { background: var(--panel); color: var(--text); }
 .map-link.via-cdp { stroke: #5b6f96; stroke-dasharray: 5 4; }
 .map-link.via-both { stroke: #6f86ad; }
 .map-link:hover { stroke: #93a8cc; stroke-width: 2.2; }
-.link-label {
-  fill: #b7c2d8; font: 9.5px "Cascadia Mono", Consolas, monospace;
-  paint-order: stroke; stroke: #0b1220; stroke-width: 3px; stroke-linejoin: round;
-  opacity: 0; pointer-events: none; transition: opacity .12s;
+.link-label { fill: #b7c2d8; font: 9.5px "Cascadia Mono", Consolas, monospace; }
+.link-tag { opacity: 0; pointer-events: none; transition: opacity .12s; }
+.link-tag-bg { fill: #0b1220; stroke: #26344e; stroke-width: 1; }
+.map-link:hover + .link-tag, #map-svg.zoom-detail .link-tag { opacity: 1; }
+.layer-label {
+  fill: #7d8ba6; font: 600 10px "Segoe UI", sans-serif; letter-spacing: 1.6px;
 }
-.map-link:hover + .link-label, #map-svg.show-ports .link-label { opacity: 1; }
 
 .map-node.dim, .map-link.dim { opacity: 0.16; }
 .map-node.hit .node-rect { stroke: #5b8cff; stroke-width: 2; }

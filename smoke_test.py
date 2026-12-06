@@ -372,7 +372,8 @@ def fake_reachable(ip: str, attempts: int = 2, gap: float = 2.0) -> bool:
     return sim.up
 
 
-def fake_transfer_scp(dev: Any, user: str, pw: str, fw_file: str) -> Dict[str, Any]:
+def fake_transfer_scp(dev: Any, user: str, pw: str, fw_file: str,
+                      *args: Any, **kwargs: Any) -> Dict[str, Any]:
     sim = REG[dev.ip]
     sim.files[fw_file] = len(FW_BYTES)
     sim.md5[fw_file] = FW_MD5

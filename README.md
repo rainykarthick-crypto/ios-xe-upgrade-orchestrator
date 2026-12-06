@@ -24,7 +24,8 @@ created next to the executable on first run.
   added by hand; Fleet has a one-click Upgrade button per row
 
 **Transfers**
-- SCP push (paramiko SFTP first, then a built-in SCP client, then pscp)
+- SCP push over a session tuned for bulk transfer, with the partial image
+  wiped before every attempt; pscp and SFTP are fallbacks
 - Built-in TFTP server (RFC 1350, read-only)
 - Built-in FTP server (passive mode, read-only)
 - SCP collector that receives images and configs pushed from a switch
@@ -36,7 +37,9 @@ created next to the executable on first run.
 - Read-only scan of model and version
 - Pre-flight image/platform compatibility check
 - Compliance view: on-target percentage and end-of-sale flags
-- Topology map built from **both** LLDP and CDP, drawing managed switches only
+- Topology map built from **both** LLDP and CDP, drawing managed switches only;
+  link ports appear on hover and when zoomed in, and access points/PCs are
+  counted as endpoints instead of being drawn as switches
 - Connection-safe upgrade plan: access leaves first, distribution next, core
   last, with a warning for every switch that is the only path to others
 - Live run view: one card per selected switch with its phase, IP and elapsed

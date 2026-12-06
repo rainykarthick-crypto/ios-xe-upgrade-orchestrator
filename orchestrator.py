@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -274,7 +274,7 @@ USE_PSCP = True
 PSCP_TRANSFER_FALLBACK = True
 # paramiko SFTP needs no loose binary in the base folder; pscp stays as the
 # fallback for hosts where the SFTP subsystem is disabled.
-SFTP_FIRST = True
+SFTP_FIRST = False      # optional: try SFTP before SCP (SCP is the reliable path)
 TRANSFER_RETRY_ATTEMPTS = 3
 TRANSFER_RETRY_DELAY_SEC = 30
 VERIFY_TRANSFER_HASH = True
@@ -3221,9 +3221,29 @@ def _pscp_run_once(ip: str, user: str, pw: str, local_path: str, remote_name: st
             pass
 
 
+def _bulk_client(ip: str, user: str, pw: str, port: int = 22) -> Any:
+    """SSH client tuned for a multi-hundred-MB push (no compression, big window)."""
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client.connect(ip, port=int(port), username=user, password=pw,
+                   timeout=CONNECT_TIMEOUT_SEC,
+                   banner_timeout=CONNECT_TIMEOUT_SEC,
+                   auth_timeout=CONNECT_TIMEOUT_SEC,
+                   look_for_keys=False, allow_agent=False, compress=False)
+    transport = client.get_transport()
+    if transport is not None:
+        transport.set_keepalive(30)
+        try:
+            transport.default_window_size = 4 * 1024 * 1024
+            transport.default_max_packet_size = 32768
+        except Exception:
+            pass
+    return client
+
+
 def _sftp_transfer(ip: str, user: str, pw: str, local_path: str, remote_name: str,
                    host: str = "") -> Dict[str, Any]:
-    """paramiko SFTP fallback when pscp is unusable."""
+    """paramiko SFTP fallback when SCP and pscp are unusable."""
     out: Dict[str, Any] = {"ok": False, "error": "", "bytes": 0, "seconds": 0.0,
                            "stalled": False, "output": []}
     if paramiko is None:
@@ -3233,14 +3253,7 @@ def _sftp_transfer(ip: str, user: str, pw: str, local_path: str, remote_name: st
     client = None
     sftp = None
     try:
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        client.connect(ip, username=user, password=pw, timeout=CONNECT_TIMEOUT_SEC,
-                       banner_timeout=CONNECT_TIMEOUT_SEC, auth_timeout=CONNECT_TIMEOUT_SEC,
-                       look_for_keys=False, allow_agent=False)
-        transport = client.get_transport()
-        if transport is not None:
-            transport.set_keepalive(30)
+        client = _bulk_client(ip, user, pw)
         sftp = client.open_sftp()
         total = os.path.getsize(local_path)
         remote = "flash:/%s" % remote_name
@@ -3290,16 +3303,8 @@ def _scp_push(ip: str, user: str, pw: str, local_path: str, remote_name: str,
     client = None
     channel = None
     try:
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        client.connect(ip, port=int(port), username=user, password=pw,
-                       timeout=CONNECT_TIMEOUT_SEC,
-                       banner_timeout=CONNECT_TIMEOUT_SEC,
-                       auth_timeout=CONNECT_TIMEOUT_SEC,
-                       look_for_keys=False, allow_agent=False)
+        client = _bulk_client(ip, user, pw, port)
         transport = client.get_transport()
-        if transport is not None:
-            transport.set_keepalive(30)
         channel = transport.open_session()
         channel.settimeout(120)
         channel.exec_command("scp -t flash:/")
@@ -3314,6 +3319,8 @@ def _scp_push(ip: str, user: str, pw: str, local_path: str, remote_name: str,
             return result
 
         sent = 0
+        last_log = 0.0
+        last_pct = -1
         with open(local_path, "rb") as handle:
             while True:
                 if SHUTDOWN_REQ.is_set():
@@ -3325,19 +3332,21 @@ def _scp_push(ip: str, user: str, pw: str, local_path: str, remote_name: str,
                 channel.sendall(chunk)
                 sent += len(chunk)
                 if host and size:
-                    set_phase(host, "TRANSFER", _progress_bar(sent * 100.0 / size),
-                              pct=sent * 100.0 / size)
+                    pct = sent * 100.0 / size
+                    set_phase(host, "TRANSFER", _progress_bar(pct), pct=pct)
+                    now = time.time()
+                    if now - last_log >= 3 and int(pct) != last_pct:
+                        last_log, last_pct = now, int(pct)
+                        dev_live_log(host, "scp: %d%% (%d of %d MB)"
+                                     % (int(pct), sent // 1048576, size // 1048576))
         channel.sendall(b"\x00")
         if channel.recv(1) != b"\x00":
             result["error"] = "SCP transfer not confirmed by the switch"
             return result
-        channel.sendall(b"\x01")
-        try:
-            channel.recv(1)
-        except Exception:
-            pass
         result.update({"ok": True, "bytes": sent,
                        "seconds": round(time.time() - started, 1)})
+        if host:
+            dev_live_log(host, "scp: complete in %.0fs" % result["seconds"])
         return result
     except Exception as exc:
         result["error"] = "scp push failed: %s: %s" % (type(exc).__name__, exc)
@@ -3351,8 +3360,30 @@ def _scp_push(ip: str, user: str, pw: str, local_path: str, remote_name: str,
                 pass
 
 
-def transfer_firmware(dev: Any, user: str, pw: str, fw_file: str) -> Dict[str, Any]:
-    """pscp with retries, with an SFTP fallback when pscp cannot be used."""
+def _remote_delete(ip: str, user: str, pw: str, fw_file: str, host: str,
+                   enable_pw: str = "") -> bool:
+    """Remove a partial image before a transfer attempt."""
+    conn = None
+    try:
+        conn = do_connect(ip, host, user, pw, enable_pw)
+        _sh(conn, "delete /force flash:%s" % fw_file, 60, host)
+        return True
+    except Exception as exc:
+        dev_log(host, "WARN", "pre-transfer wipe skipped: %s" % exc)
+        return False
+    finally:
+        _disconnect(conn)
+
+
+def transfer_firmware(dev: Any, user: str, pw: str, fw_file: str,
+                      enable_pw: str = "") -> Dict[str, Any]:
+    """SCP push first, then pscp, then SFTP, with a wipe before every attempt.
+
+    SFTP is last on purpose: a switch that accepts the SSH session but never
+    answers the subsystem request leaves open_sftp() hanging, which is what
+    stalled the first multi-switch run.  SCP speaks the same session without
+    negotiating a subsystem, so it works on classic IOS and IOS-XE alike.
+    """
     host = dev_key(dev)
     local_path = str(FIRMWARE_DIR / fw_file)
     if not os.path.exists(local_path):
@@ -3363,11 +3394,13 @@ def transfer_firmware(dev: Any, user: str, pw: str, fw_file: str) -> Dict[str, A
         if SHUTDOWN_REQ.is_set():
             return {"ok": False, "error": "shutdown requested"}
         set_phase(host, "TRANSFER", "attempt %d/%d" % (attempt, TRANSFER_RETRY_ATTEMPTS))
+        dev_log(host, "INFO", "transfer attempt %d/%d (%s)"
+                % (attempt, TRANSFER_RETRY_ATTEMPTS, fw_file))
+        _remote_delete(dev.ip, user, pw, fw_file, host, enable_pw)
         last = {"ok": False, "error": "no transfer method available"}
         if SFTP_FIRST and paramiko is not None:
             last = _sftp_transfer(dev.ip, user, pw, local_path, fw_file, host)
         if not last.get("ok") and paramiko is not None:
-            # classic IOS has no SFTP subsystem; SCP over paramiko always works
             if SFTP_FIRST:
                 dev_log(host, "WARN", "SFTP failed (%s); trying SCP" % last.get("error"))
             last = _scp_push(dev.ip, user, pw, local_path, fw_file, host)
@@ -3378,11 +3411,9 @@ def transfer_firmware(dev: Any, user: str, pw: str, fw_file: str) -> Dict[str, A
             if last.get("retry_with_pw"):
                 last = _pscp_run_once(dev.ip, user, pw, local_path, fw_file, host,
                                       hostkey)
-        if not last.get("ok") and PSCP_TRANSFER_FALLBACK and not SFTP_FIRST:
-            dev_log(host, "WARN", "pscp failed (%s); trying SFTP fallback" % last.get("error"))
-            fallback = _sftp_transfer(dev.ip, user, pw, local_path, fw_file, host)
-            if fallback.get("ok"):
-                last = fallback
+        if not last.get("ok") and paramiko is not None and not SFTP_FIRST:
+            dev_log(host, "WARN", "pscp failed (%s); trying SFTP" % last.get("error"))
+            last = _sftp_transfer(dev.ip, user, pw, local_path, fw_file, host)
         if last.get("ok"):
             remote_size = _remote_file_size(dev.ip, user, pw, fw_file, host)
             if remote_size is not None and abs(remote_size - local_size) > 4096:
@@ -4363,7 +4394,7 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
                 _disconnect(conn)
                 conn = None
                 with large_guard(is_large_model(dev.model)):
-                    tr = transfer_firmware(dev, user, pw, dev.fw_file)
+                    tr = transfer_firmware(dev, user, pw, dev.fw_file, enable_pw)
             if not tr.get("ok"):
                 result["error"] = tr.get("error") or "transfer failed"
                 update_record(host, status="FAILED", stage="TRANSFER",
@@ -5898,9 +5929,10 @@ def run_validation(verbose: bool = True) -> int:
         src = inspect.getsource(precheck_classic_device)
         return "TRANSFER_METHOD" in src and "archive download-sw" in src
 
-    def t_sftp_first() -> bool:
+    def t_scp_before_sftp() -> bool:
         src = inspect.getsource(transfer_firmware)
-        return "SFTP_FIRST" in src and src.index("_sftp_transfer") < src.index("_pscp_run_once")
+        return (src.index("_scp_push") < src.index("_pscp_run_once")
+                < src.rindex("_sftp_transfer"))
 
     def t_ftp_module() -> bool:
         return FtpServeServer is not None
@@ -6090,7 +6122,7 @@ def run_validation(verbose: bool = True) -> int:
     add("image compat: clean case", t_image_compat_clean)
     add("stacked archive path", t_stacked_archive_path)
     add("stacked requires tftp", t_stacked_requires_tftp)
-    add("sftp preferred over pscp", t_sftp_first)
+    add("scp before pscp before sftp", t_scp_before_sftp)
     add("tftp url port 69", t_tftp_url)
     add("tftp url custom port", t_tftp_url_port)
     add("catalogue merge", t_catalogue_merge)

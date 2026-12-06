@@ -1229,7 +1229,8 @@ def annotate_topology(nodes: List[Dict[str, Any]],
                         % (" and ".join(group["switches"]), protected))
     unreachable = [{"hostname": node.get("hostname") or node["id"],
                     "label": node.get("label") or node["id"], "ip": node["ip"]}
-                   for node in nodes if node.get("hop") is None]
+                   for node in nodes
+                   if node.get("hop") is None and not node.get("endpoint")]
 
     order = [row["hostname"] for wave in waves for row in wave["devices"]]
     return {"waves": waves, "order": order, "warnings": warnings,
@@ -1357,6 +1358,12 @@ def collect_map(payload: Dict[str, Any]) -> Dict[str, Any]:
                           "via": "both" if len(link["sources"]) > 1
                           else next(iter(link["sources"]), "lldp")})
 
+    linked = {endpoint for link in link_list for endpoint in (link["a"], link["b"])}
+    for node in nodes:
+        if (node["id"] not in linked
+                and re.match(r"^(AP|WLC|PHONE|CAMERA|PRINTER|TV)(?:[-_ .]|$)",
+                             node["hostname"], re.I)):
+            node["endpoint"] = True
     plan = annotate_topology(nodes, link_list)
     add_event("INFO", "map collected: %d node(s), %d managed link(s), %d unmanaged"
               % (len(nodes), len(link_list),
