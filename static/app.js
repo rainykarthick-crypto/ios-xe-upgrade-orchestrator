@@ -523,7 +523,7 @@ async function refreshUpgrade() {
     const failed = (d.rows || []).filter(r => r.phase === "FAILED").length;
     $("#live-bar").style.width = total ? Math.round(((done + failed) / total) * 100) + "%" : "0%";
     $("#run-note").textContent = run.active
-      ? "running " + (run.id || "")
+      ? "running " + (run.id || "") + (run.awake ? " · Windows sleep blocked" : "")
       : (run.finished ? "last run " + (run.id || "") + " finished" : "");
     const target = await api("/api/health");
     $("#upgrade-target").textContent =

@@ -1733,6 +1733,12 @@ def ssh_bulk_tuning(conn: Any, host: str, version: str = "") -> bool:
         ]
     else:
         candidates = [
+            # IOS asks for the TCP window to be set to the same value before
+            # it accepts the SSH one ("Please configure ip tcp window-size...").
+            (["ip tcp window-size %d" % SSH_LEGACY_WINDOW,
+              "ip ssh window-size %d" % SSH_LEGACY_WINDOW],
+             "ip ssh window-size",
+             ["no ip ssh window-size", "no ip tcp window-size"]),
             (["ip ssh window-size %d" % SSH_LEGACY_WINDOW],
              "ip ssh window-size", ["no ip ssh window-size"]),
             (["ip tcp window-size %d" % SSH_LEGACY_WINDOW],
@@ -4566,6 +4572,10 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
             else:
                 need_transfer = False
         result["needs_transfer"] = need_transfer
+        if not need_transfer:
+            # Nothing to move: say so instead of leaving the card on the last
+            # pre-check step while the wave's transfers finish.
+            set_phase(host, "QUEUE", "image already on flash · waiting for the wave")
 
         if DRY_RUN:
             result["ok"] = True
@@ -4717,6 +4727,7 @@ def install_worker(dev: Device, user: str, pw: str, transfer_result: Dict[str, A
             dev_log(host, "OK", msg)
 
         # The whole wave finishes transfer and MD5 before any of it reloads.
+        set_phase(host, "QUEUE", "MD5 ok · waiting for the rest of the wave")
         _pass_barrier()
 
         # Optional throttle: 0 means the wave reloads together.
