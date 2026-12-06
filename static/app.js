@@ -2217,6 +2217,9 @@ async function poll() {
 window.addEventListener("hashchange", route);
 document.addEventListener("DOMContentLoaded", () => {
   wire();
+  api("/api/health").then(h => {
+    $("#app-version").textContent = "v" + (h.orchestrator || "?");
+  }).catch(() => {});
   route();
   tickClock();
   setInterval(tickClock, 1000);

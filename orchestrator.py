@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -3281,6 +3281,16 @@ def _sftp_transfer(ip: str, user: str, pw: str, local_path: str, remote_name: st
                 pass
 
 
+def _channel_text(channel: Any, limit: int = 200) -> str:
+    """Whatever the switch printed instead of an SCP ack."""
+    try:
+        channel.settimeout(2)
+        data = channel.recv(limit)
+        return (data or b"").decode("utf-8", "replace").strip()[:160]
+    except Exception:
+        return ""
+
+
 def _scp_push(ip: str, user: str, pw: str, local_path: str, remote_name: str,
               host: str = "", port: int = 22) -> Dict[str, Any]:
     """Push the image with the SCP protocol over our own SSH transport.
@@ -3302,21 +3312,38 @@ def _scp_push(ip: str, user: str, pw: str, local_path: str, remote_name: str,
     started = time.time()
     client = None
     channel = None
+    size = os.path.getsize(local_path)
+    if host:
+        dev_live_log(host, "scp: connecting to %s for %s (%.0f MB)"
+                     % (ip, remote_name, size / 1048576.0))
     try:
         client = _bulk_client(ip, user, pw, port)
         transport = client.get_transport()
         channel = transport.open_session()
-        channel.settimeout(120)
-        channel.exec_command("scp -t flash:/")
-        if channel.recv(1) != b"\x00":
-            result["error"] = "SCP sink did not acknowledge"
+        channel.settimeout(30)
+        channel.exec_command("scp -t flash:%s" % remote_name)
+        if host:
+            dev_live_log(host, "scp: waiting for the sink")
+        ack = channel.recv(1)
+        if ack != b"\x00":
+            detail = _channel_text(channel)
+            result["error"] = ("SCP sink did not acknowledge (got %r%s)"
+                               % (ack or b"", (": " + detail) if detail else ""))
+            if host:
+                dev_live_log(host, "scp: " + result["error"])
             return result
 
-        size = os.path.getsize(local_path)
         channel.sendall(("C0644 %d %s\n" % (size, remote_name)).encode())
-        if channel.recv(1) != b"\x00":
-            result["error"] = "SCP header rejected by the switch"
+        ack = channel.recv(1)
+        if ack != b"\x00":
+            detail = _channel_text(channel)
+            result["error"] = ("SCP header rejected by the switch (got %r%s)"
+                               % (ack or b"", (": " + detail) if detail else ""))
+            if host:
+                dev_live_log(host, "scp: " + result["error"])
             return result
+        if host:
+            dev_live_log(host, "scp: header accepted, streaming")
 
         sent = 0
         last_log = 0.0
@@ -3350,6 +3377,8 @@ def _scp_push(ip: str, user: str, pw: str, local_path: str, remote_name: str,
         return result
     except Exception as exc:
         result["error"] = "scp push failed: %s: %s" % (type(exc).__name__, exc)
+        if host:
+            dev_live_log(host, "scp: " + result["error"])
         return result
     finally:
         for obj in (channel, client):
@@ -3366,7 +3395,11 @@ def _remote_delete(ip: str, user: str, pw: str, fw_file: str, host: str,
     conn = None
     try:
         conn = do_connect(ip, host, user, pw, enable_pw)
-        _sh(conn, "delete /force flash:%s" % fw_file, 60, host)
+        listing = _sh(conn, "dir flash:%s" % fw_file, 30, host)
+        if fw_file not in (listing or ""):
+            return False
+        dev_live_log(host, "wipe: delete /force flash:%s" % fw_file)
+        _sh(conn, "delete /force flash:%s" % fw_file, 30, host)
         return True
     except Exception as exc:
         dev_log(host, "WARN", "pre-transfer wipe skipped: %s" % exc)
@@ -3403,9 +3436,11 @@ def transfer_firmware(dev: Any, user: str, pw: str, fw_file: str,
         if not last.get("ok") and paramiko is not None:
             if SFTP_FIRST:
                 dev_log(host, "WARN", "SFTP failed (%s); trying SCP" % last.get("error"))
+            set_phase(host, "TRANSFER", "scp push %d/%d" % (attempt, TRANSFER_RETRY_ATTEMPTS))
             last = _scp_push(dev.ip, user, pw, local_path, fw_file, host)
         if not last.get("ok") and USE_PSCP:
             dev_log(host, "WARN", "SCP failed (%s); trying pscp" % last.get("error"))
+            set_phase(host, "TRANSFER", "pscp %d/%d" % (attempt, TRANSFER_RETRY_ATTEMPTS))
             hostkey = _remote_host_key(dev.ip, user, pw)
             last = _pscp_run_once(dev.ip, user, pw, local_path, fw_file, host, hostkey)
             if last.get("retry_with_pw"):
@@ -3413,6 +3448,7 @@ def transfer_firmware(dev: Any, user: str, pw: str, fw_file: str,
                                       hostkey)
         if not last.get("ok") and paramiko is not None and not SFTP_FIRST:
             dev_log(host, "WARN", "pscp failed (%s); trying SFTP" % last.get("error"))
+            set_phase(host, "TRANSFER", "sftp %d/%d" % (attempt, TRANSFER_RETRY_ATTEMPTS))
             last = _sftp_transfer(dev.ip, user, pw, local_path, fw_file, host)
         if last.get("ok"):
             remote_size = _remote_file_size(dev.ip, user, pw, fw_file, host)
