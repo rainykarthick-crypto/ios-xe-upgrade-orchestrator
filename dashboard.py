@@ -91,6 +91,7 @@ RUN = {
     "error": "",
     "phase": "idle",
     "ticket": "",
+    "awake": False,
 }
 SETTINGS = {
     "base": str(_default_base()),
@@ -491,7 +492,8 @@ def start_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         RUN.update({"id": orch.RUN_ID, "active": True, "started": time.time(),
                     "finished": 0.0, "locations": run_locations,
                     "mode": ("dry-run " if orch.DRY_RUN else "") + method.upper(),
-                    "error": "", "phase": "starting", "ticket": ticket})
+                    "error": "", "phase": "starting", "ticket": ticket,
+                    "awake": os.name == "nt"})
     add_event("INFO", "run %s started: %d device(s), %s%s"
               % (orch.RUN_ID, len(devices),
                  "dry-run" if orch.DRY_RUN else method.upper(),
@@ -511,6 +513,7 @@ def start_run(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _run_thread(devices: List[Any], ctx: Any) -> None:
+    orch.set_system_awake(True)
     try:
         orch.prescan_models(devices, ctx)
         by_location: Dict[str, List[Any]] = {}
@@ -531,8 +534,10 @@ def _run_thread(devices: List[Any], ctx: Any) -> None:
         add_event("ERROR", "run failed: %s" % RUN["error"])
         traceback.print_exc()
     finally:
+        orch.set_system_awake(False)
         with STATE_LOCK:
             RUN["active"] = False
+            RUN["awake"] = False
             RUN["finished"] = time.time()
         summary = run_summary()
         add_event("INFO", "run %s finished: %d done, %d failed"

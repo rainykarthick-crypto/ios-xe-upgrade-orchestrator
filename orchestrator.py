@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -1100,6 +1100,24 @@ def do_connect(ip: str, host: str, user: str, pw: str, enable_pw: str = "",
         pass
     dev_log(host, "INFO", "ssh session established to %s" % ip)
     return client
+
+
+def set_system_awake(awake: bool) -> None:
+    """Stop Windows from idle-sleeping while a run is active.
+
+    Sleep suspends every SSH session mid-command; on resume the reads time
+    out and devices appear stuck in pre-check or transfer.
+    """
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS = 0x80000000
+        ES_SYSTEM_REQUIRED = 0x00000001
+        flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if awake else 0)
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
 
 
 def _disconnect(conn: Any, release: bool = True) -> None:
@@ -3009,9 +3027,13 @@ def save_config_snapshot(conn: Any, host: str, location: str, ip: str,
 
 def backup_config(conn: Any, host: str, location: str = "", ip: str = "") -> str:
     """Snapshot the running config before anything is changed."""
-    text = _sh(conn, "show running-config", 180, host)
+    text = _sh(conn, "show running-config", 90, host)
     if text:
         save_config_snapshot(conn, host, location, ip, "pre", text)
+        dev_live_log(host, "backup: %d config line(s) saved" % len(text.splitlines()))
+    else:
+        dev_log(host, "WARN", "running-config came back empty; backup skipped")
+        dev_live_log(host, "backup: no output from show running-config")
     return text
 
 
@@ -4516,6 +4538,9 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
 
         set_phase(host, "PRE-CHECK", "backing up config")
         result["pre_config"] = backup_config(conn, host, dev.location, dev.ip)
+        dev_live_log(host, "precheck: %s %s, %d member(s), image %s"
+                     % (dev.model or "?", dev.start_version or "?",
+                        result.get("members", 1), dev.fw_file or "?"))
 
         on_flash = _file_on_flash(conn, host, dev.fw_file)
         need_transfer = not on_flash
@@ -5960,6 +5985,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             _safe_print("  aborted by operator")
             return 1
 
+        set_system_awake(True)
         log_master("INFO", "run %s starting: %d device(s), dry_run=%s"
                    % (RUN_ID, len(devices), DRY_RUN))
 
@@ -6007,6 +6033,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1 if failed else 0
     finally:
         SHUTDOWN_REQ.set()
+        set_system_awake(False)
         release_lock()
 
 
@@ -6480,6 +6507,12 @@ def run_validation(verbose: bool = True) -> int:
     add("topology-safe install groups", t_independent_sets)
 
     add("auto transfer pulls over FTP", t_auto_transfer_method)
+    def t_keep_awake() -> bool:
+        set_system_awake(True)
+        set_system_awake(False)
+        return "SetThreadExecutionState" in inspect.getsource(set_system_awake)
+
+    add("keeps the system awake", t_keep_awake)
     add("wave barrier before reload", t_wave_barrier)
     add("topology hop depth", t_topology_hops)
     add("ssh bulk tuning tiers", t_ssh_bulk_tiers)

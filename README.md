@@ -51,6 +51,8 @@ created next to the executable on first run.
   run starts, and switches with the same name are kept apart by IP
 
 **Change control**
+- Windows is kept awake for the whole run (`SetThreadExecutionState`), so a
+  sleeping PC cannot freeze an SSH session mid-command
 - Rollout order: switches farthest from the core first (LLDP/CDP depth from
   the pre-scan), then distribution, core last
 - A wave transfers and hash-verifies every switch first, then installs in
