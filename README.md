@@ -21,6 +21,11 @@ created next to the executable on first run.
 - MD5 verification, post-reboot version check, config drift detection
 - A switch already running the target is marked VERIFIED and skipped: no image
   transfer, no reload
+- A transfer that stops reporting progress for 10 minutes is abandoned and
+  marked FAILED, so one dead session cannot hold the whole wave
+- A device that refuses privilege 15 is skipped with a hint (NX-OS is not
+  supported); after the reload the boot variable and install commit are
+  checked and recorded as boot_ok / commit_ok
 - Per-device retry limits and a fleet abort gate
 - Upgrade a whole location, a chosen subset of devices, or a single switch
   added by hand; Fleet has a one-click Upgrade button per row

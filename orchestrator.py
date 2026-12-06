@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -270,7 +270,7 @@ INSTALL_WORKERS = 10
 # and passed MD5 (the barrier model).  A positive number throttles reloads
 # to that many at a time.
 MAX_CONCURRENT_REBOOTS = 0
-MD5_BARRIER_SEC = 3600
+MD5_BARRIER_SEC = 600
 REBOOT_GATE: Optional[threading.Semaphore] = None
 
 
@@ -505,6 +505,9 @@ SHUTDOWN_COUNT = 0
 
 DEV_STATE: Dict[str, Dict[str, Any]] = {}
 DEV_INFO: Dict[str, Dict[str, str]] = {}
+# Devices whose worker stopped reporting progress; a later phase update from
+# that worker must not overwrite the FAILED verdict.
+DEV_ABANDONED: set = set()
 STATE_LOCK = threading.RLock()
 
 TEMP_CHANGES: Dict[str, Dict[str, Any]] = {}
@@ -630,6 +633,8 @@ def dev_live_log(host: str, line: str) -> None:
 def set_phase(host: str, phase: str, detail: str = "", pct: Optional[float] = None) -> None:
     now = time.time()
     with STATE_LOCK:
+        if host in DEV_ABANDONED and phase != "FAILED":
+            return
         st = DEV_STATE.setdefault(host, {})
         st.setdefault("start", now)
         if st.get("phase") != phase:
@@ -2873,6 +2878,16 @@ def _classic_archive_upgrade(conn: Any, dev: Any, host: str, user: str, pw: str,
         return (False, "version %s confirmed but the session could not be re-opened"
                 % post_ver, post_ver)
     try:
+        boot_path = ""
+        try:
+            boot_path = classic_boot_image(check_conn, host)
+        except Exception:
+            boot_path = ""
+        boot_ok = bool(boot_path) and os.path.basename(boot_path) == os.path.basename(fw_file)
+        dev_log(host, "OK" if boot_ok else "WARN",
+                "boot variable: %s" % (boot_path or "empty"))
+        update_record(host, boot_ok="yes" if boot_ok else "no")
+
         health_ok, health_msg = health_check(check_conn, host, 1)
         dev_log(host, "OK" if health_ok else "WARN", "post-reboot health: %s" % health_msg)
         post_cfg = _sh(check_conn, "show running-config", 180, host)
@@ -2950,6 +2965,16 @@ def run_classic_upgrade(conn: Any, dev: Any, host: str, user: str, pw: str,
         return (False, "version %s confirmed but the session could not be re-opened"
                 % post_ver, post_ver)
     try:
+        boot_path = ""
+        try:
+            boot_path = classic_boot_image(check_conn, host)
+        except Exception:
+            boot_path = ""
+        boot_ok = bool(boot_path) and os.path.basename(boot_path) == os.path.basename(fw_file)
+        dev_log(host, "OK" if boot_ok else "WARN",
+                "boot variable: %s" % (boot_path or "empty"))
+        update_record(host, boot_ok="yes" if boot_ok else "no")
+
         health_ok, health_msg = health_check(check_conn, host, 1)
         dev_log(host, "OK" if health_ok else "WARN", "post-reboot health: %s" % health_msg)
         post_cfg = _sh(check_conn, "show running-config", 180, host)
@@ -4325,6 +4350,19 @@ def wait_reboot_and_verify(ip: str, target_ver: str, host: str, user: str, pw: s
     if not versions_match(post_ver, target_ver):
         return (False, "post-reboot version %s != %s" % (post_ver or "?", target_ver), conn)
 
+    boot_out = _sh(conn, "show boot | include BOOT", 60, host)
+    boot_ok = "packages.conf" in (boot_out or "")
+    summary = _parse_install_summary(_sh(conn, "show install summary", 120, host))
+    commit_ok = (summary_committed_on_target(summary, target_ver)
+                 or _sum_status_for(summary, target_ver) == "C")
+    dev_log(host, "OK" if boot_ok else "WARN",
+            "boot variable: %s" % ((boot_out or "").strip()[:80] or "empty"))
+    dev_log(host, "OK" if commit_ok else "WARN",
+            "install summary: %s" % ("target committed" if commit_ok
+                                     else "commit not confirmed"))
+    update_record(host, boot_ok="yes" if boot_ok else "no",
+                  commit_ok="yes" if commit_ok else "no")
+
     health_ok, health_msg = health_check(conn, host, st.get("members", 1))
     dev_log(host, "OK" if health_ok else "WARN", "post-reboot health: %s" % health_msg)
 
@@ -4388,9 +4426,10 @@ _CKPT_SEEN: Dict[str, str] = {}
 
 RECORD_FIELDS = ["hostname", "ip", "location", "model", "status", "stage",
                  "start_version", "target_version", "post_version", "fw_file",
-                 "rollback_image", "md5_ok", "install_started",
-                 "reboot_detected", "verify_pending", "clock_corrected",
-                 "config_diff_lines", "duration_sec", "attempts", "error"]
+                 "rollback_image", "md5_ok", "boot_ok", "commit_ok",
+                 "install_started", "reboot_detected", "verify_pending",
+                 "clock_corrected", "config_diff_lines", "duration_sec",
+                 "attempts", "error"]
 
 
 def dev_key(dev: Any) -> str:
@@ -4417,6 +4456,7 @@ def register_devices(devices: List[Any]) -> None:
     with STATE_LOCK:
         DEV_STATE.clear()
         DEV_INFO.clear()
+        DEV_ABANDONED.clear()
         now = time.time()
         for dev in devices:
             key = dev_key(dev)
@@ -4542,9 +4582,12 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
         conn = do_connect(dev.ip, host, user, pw, enable_pw)
         dev.model_hint = dev.model_hint or ""
         if not ensure_priv15(conn, host):
-            result["error"] = "not priv 15"
-            update_record(host, status="FAILED", stage="PRE-CHECK",
+            result["error"] = ("skipped: not priv 15 — check the enable password; "
+                               "NX-OS devices are not supported")
+            update_record(host, status="SKIPPED", stage="PRE-CHECK",
                           error=result["error"])
+            set_phase(host, "SKIPPED", "not priv 15")
+            dev_log(host, "WARN", result["error"])
             _disconnect(conn)
             return result
         set_phase(host, "PRE-CHECK", "reading inventory")
@@ -5086,17 +5129,28 @@ def _collect_install_futures(ifut: Dict[Any, Any], results: List[Tuple[Any, ...]
     ifut.clear()
 
 
+TRANSFER_STALL_SEC = 600
+
+
 def _run_transfer_phase(devices: List[Device], ctx: RunCtx, workers: int,
                         results: List[Tuple[Any, ...]]) -> List[Tuple[Any, Any]]:
-    """Transfer every device in the wave; return the ones ready to install."""
+    """Transfer every device in the wave; return the ones ready to install.
+
+    A device whose phase and percentage stop moving for TRANSFER_STALL_SEC is
+    abandoned and marked FAILED, so one dead session cannot hold the wave (and
+    therefore the install phase) hostage.
+    """
     completed: List[Tuple[Any, Any]] = []
     if not devices:
         return completed
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futures = {pool.submit(transfer_worker, dev, ctx.user, ctx.pw, ctx.location,
-                               ctx.enable_pw): dev for dev in devices}
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    futures = {pool.submit(transfer_worker, dev, ctx.user, ctx.pw, ctx.location,
+                           ctx.enable_pw): dev for dev in devices}
+    last_seen: Dict[str, tuple] = {}
+    quiet_since: Dict[str, float] = {}
+    try:
         while futures:
-            done, _ = wait(list(futures.keys()), timeout=15, return_when=FIRST_COMPLETED)
+            done, _ = wait(list(futures.keys()), timeout=10, return_when=FIRST_COMPLETED)
             for fut in done:
                 dev = futures.pop(fut)
                 try:
@@ -5106,10 +5160,15 @@ def _run_transfer_phase(devices: List[Device], ctx: RunCtx, workers: int,
                             "error": _one_line("%s: %s" % (type(exc).__name__, exc)),
                             "conn": None, "host": dev.hostname, "ip": dev.ip}
                 if not tres.get("ok"):
-                    update_record(dev_key(dev), status="FAILED", stage="TRANSFER",
-                                  error=tres.get("error", "transfer failed"))
-                    set_phase(dev_key(dev), "FAILED", (tres.get("error") or "transfer failed")[:24])
-                    results.append((False, dev, tres.get("error", "transfer failed"), 0.0, {}))
+                    err = tres.get("error") or "transfer failed"
+                    skipped = err.startswith("skipped:")
+                    update_record(dev_key(dev),
+                                  status="SKIPPED" if skipped else "FAILED",
+                                  stage="TRANSFER", error=err)
+                    set_phase(dev_key(dev), "SKIPPED" if skipped else "FAILED",
+                              ("skipped" if skipped else err)[:24])
+                    results.append((bool(skipped), dev, "" if skipped else err,
+                                    0.0, {"skipped": True} if skipped else {}))
                     continue
                 if tres.get("dry_run"):
                     results.append((True, dev, "", tres.get("duration", 0.0), {"dry_run": True}))
@@ -5119,8 +5178,31 @@ def _run_transfer_phase(devices: List[Device], ctx: RunCtx, workers: int,
                                     {"already_on_target": True}))
                     continue
                 completed.append((dev, tres))
+
+            now = time.time()
+            for fut, dev in list(futures.items()):
+                key = dev_key(dev)
+                state = DEV_STATE.get(key) or {}
+                stamp = (state.get("phase"), state.get("pct"), state.get("detail"))
+                if last_seen.get(key) != stamp:
+                    last_seen[key] = stamp
+                    quiet_since[key] = now
+                    continue
+                if now - quiet_since.get(key, now) <= TRANSFER_STALL_SEC:
+                    continue
+                futures.pop(fut)
+                with STATE_LOCK:
+                    DEV_ABANDONED.add(key)
+                dev_log(key, "ERROR", "no progress for %d s; this session looks dead, "
+                                      "abandoning the attempt" % TRANSFER_STALL_SEC)
+                update_record(key, status="FAILED", stage="TRANSFER",
+                              error="stalled: no progress for %d s" % TRANSFER_STALL_SEC)
+                set_phase(key, "FAILED", "stalled — no progress")
+                results.append((False, dev, "stalled: no progress", 0.0, {}))
             if SHUTDOWN_REQ.is_set() and not done:
                 break
+    finally:
+        pool.shutdown(wait=False)
     return completed
 
 
@@ -6619,6 +6701,16 @@ def run_validation(verbose: bool = True) -> int:
         noon = time.mktime((2026, 1, 1, 12, 0, 0, 0, 0, -1))
         return window_deadline(noon, "05:00") is None
 
+    def t_transfer_stall_watchdog() -> bool:
+        src = inspect.getsource(_run_transfer_phase)
+        return "DEV_ABANDONED" in src and "TRANSFER_STALL_SEC" in src
+
+    def t_boot_and_commit_checks() -> bool:
+        src = inspect.getsource(wait_reboot_and_verify)
+        return "boot variable" in src and "install summary" in src
+
+    add("transfer stall watchdog", t_transfer_stall_watchdog)
+    add("boot and commit verification", t_boot_and_commit_checks)
     add("change window deadline", t_window_deadline)
     add("csv formula guard", t_csv_injection_guard)
     add("keeps the system awake", t_keep_awake)
