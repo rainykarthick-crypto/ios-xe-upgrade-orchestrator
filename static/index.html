@@ -247,6 +247,7 @@
             <div class="btn-row" style="margin-top:0">
               <button class="btn btn-ghost" id="preflight-run">Check images</button>
               <button class="btn btn-ghost" id="preflight-probe">Speed probe</button>
+              <button class="btn btn-ghost" id="audit-run">Site audit</button>
               <span class="hint">Image / platform match, image on disk, scan state.</span>
             </div>
           </div>
@@ -304,6 +305,20 @@
           <button class="btn btn-ghost btn-xs" id="console-full">Full log</button>
         </div>
         <pre class="console" id="device-console">waiting for devices…</pre>
+      </div>
+
+      <div class="card" id="diag-card" style="display:none">
+        <div class="card-head">
+          <h2>What went wrong</h2>
+          <span class="muted" id="diag-summary"></span>
+          <button class="btn btn-ghost btn-xs" id="diag-refresh">Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Device</th><th>Status</th><th>Error</th><th>Cause</th><th>What to do</th></tr></thead>
+            <tbody id="diag-body"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 

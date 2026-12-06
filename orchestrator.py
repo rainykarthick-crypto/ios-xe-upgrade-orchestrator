@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.9.3"
+VERSION = "1.10.0"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -2512,6 +2512,68 @@ def is_privileged(conn: Any, host: str = "") -> bool:
     if (out or "").strip():
         return False
     return _prompt_indicates_priv15(conn)
+
+
+DIAGNOSIS_RULES: Tuple[Tuple[str, str, str, str], ...] = (
+    ("unreachable on tcp/22", "unreachable", "No SSH answer",
+     "Check power, cabling and the management VLAN, then ping the switch from this PC."),
+    ("authenticationexception", "auth", "Login rejected",
+     "Check the SSH username and password; if AAA is in use, confirm TACACS allows this switch."),
+    ("tacacs+ denied", "auth", "Login rejected by AAA",
+     "Confirm the TACACS policy for this switch and account."),
+    ("not priv 15", "privilege", "Enable failed",
+     "Supply the enable password in Settings. NX-OS devices are not supported by this tool."),
+    ("firmware missing locally", "image_missing", "Image not in the firmware folder",
+     "Upload the image for this model on the Models page, or change its target."),
+    ("no firmware mapping", "model_unknown", "Model has no image mapping",
+     "Add the model on the Models page with its image and target version."),
+    ("unsupported model", "model_unknown", "Model not in the catalogue",
+     "Add the model on the Models page with its image and target version."),
+    ("insufficient_space", "space", "Not enough flash on the switch",
+     "Delete unused images on the switch; the tool purges automatically when it can."),
+    ("stalled", "stalled", "The session stopped responding",
+     "The worker was released so the run could continue. Use Resume unfinished to retry it."),
+    ("system configuration has been modified", "config_unsaved", "Config was not saved",
+     "The tool saves it and retries automatically; no action needed."),
+    ("install_busy", "install_busy", "Install engine busy",
+     "Another install was still running; the tool aborts and retries."),
+    ("already in progress", "install_busy", "Install already in progress",
+     "Another install was still running; the tool aborts and retries."),
+    ("boot variable did not move", "bootvar", "Boot variable did not change",
+     "Check `show boot`; a read-only BOOT setting or the stack master can reject the command."),
+    ("did not come back", "reboot_failed", "Switch did not return after reload",
+     "Check the console; the previous image is restored when one was recorded."),
+    ("post-reboot version", "version_mismatch", "Wrong version after reload",
+     "The tool rolls back when a previous image was known; check the image matches the model."),
+    ("size mismatch", "transfer_incomplete", "Transfer did not complete",
+     "Retry the transfer; the tool deletes the partial file and starts again."),
+    ("cannot read flash entry", "transfer_incomplete", "Image missing on flash",
+     "The transfer did not land; retry it, then check flash space on the switch."),
+    ("scp sink did not acknowledge", "scp_rejected", "SCP refused by the switch",
+     "Confirm `ip scp server enable`; the tool falls back to pscp and SFTP."),
+    ("scp push failed", "scp_failed", "SCP push failed",
+     "The tool tries pscp and SFTP next; on classic IOS prefer Auto (FTP)."),
+    ("sftp", "sftp_unavailable", "SFTP not available",
+     "Classic IOS has no SFTP; the tool uses SCP instead."),
+    ("tftp copy failed", "tftp_failed", "TFTP pull failed",
+     "TFTP moves 512 bytes per block and times out easily; use Auto (FTP)."),
+    ("timed out", "timeout", "Operation timed out",
+     "Check the link to the switch, then retry or use Resume unfinished."),
+    ("config drift", "drift", "Config changed during the upgrade",
+     "Review the diff on the Configs page before the next wave."),
+)
+
+
+def diagnose_error(error: str) -> Dict[str, str]:
+    """Turn a raw failure string into a cause and a next step."""
+    text = (error or "").lower()
+    if not text:
+        return {}
+    for needle, code, cause, action in DIAGNOSIS_RULES:
+        if needle in text:
+            return {"code": code, "cause": cause, "action": action}
+    return {"code": "other", "cause": "Unclassified failure",
+            "action": "Open this switch's console and its full log."}
 
 
 def classify_connect_error(exc: Any) -> str:
@@ -6790,6 +6852,19 @@ def run_validation(verbose: bool = True) -> int:
         src = inspect.getsource(run_state_machine)
         return "_save_running_config" in src and "SYSTEM CONFIGURATION HAS BEEN MODIFIED" in src
 
+    def t_diagnosis_rules() -> bool:
+        cases = [
+            ("unreachable on tcp/22", "unreachable"),
+            ("NetmikoAuthenticationException: bad password", "auth"),
+            ("not priv 15 — check the enable password", "privilege"),
+            ("firmware missing locally: C:/x.bin", "image_missing"),
+            ("stalled: no progress for 600 s", "stalled"),
+            ("boot variable did not move to x.bin", "bootvar"),
+            ("something nobody predicted", "other"),
+        ]
+        return all(diagnose_error(err).get("code") == code for err, code in cases)
+
+    add("failure diagnosis rules", t_diagnosis_rules)
     add("c1000 support", t_c1000_support)
     add("3650/3850 target 16.12.14", t_3650_3850_target)
     add("hostname from show version", t_hostname_parse)

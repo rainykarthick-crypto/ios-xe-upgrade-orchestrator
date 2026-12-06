@@ -62,6 +62,12 @@ created next to the executable on first run.
   run starts, and switches with the same name are kept apart by IP
 - Speed probe: pushes 1 MB to each switch and shows MB/s plus the ETA for that
   switch's own image
+- Site audit: read-only pass over a location — reachability, privilege, model,
+  version, image on disk, flash space, duplicates, on-target — on screen and
+  in Excel; nothing on the switches changes
+- Failure diagnostics: every failed or skipped switch gets a cause and a next
+  step in the "What went wrong" panel, and the card shows the cause with the
+  full error on hover
 - Excel workbook for the newest run: summary sheet plus one sheet per location
 - Site kit export: copies the exe, images and a location file to a site folder
   with SHA-256 checksums

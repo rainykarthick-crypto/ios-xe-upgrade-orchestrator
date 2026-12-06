@@ -517,6 +517,7 @@ async function refreshUpgrade() {
   try {
     const d = await api("/api/state");
     renderDevices(d.rows || []);
+    renderDiagnostics();
     const run = d.run || {};
     const total = (d.rows || []).length;
     $("#live-count").textContent = total + " device(s)";
@@ -568,11 +569,15 @@ function renderDevices(rows) {
     const ver = r.start_version && r.target_version
       ? r.start_version + " → " + r.target_version : "";
     const meta = [ip, ver].filter(Boolean).join(" · ");
+    const diag = r.diagnosis || {};
+    const detail = diag.cause ? diag.cause : (r.detail || "");
+    const detailTitle = [r.error || r.detail, diag.action]
+      .filter(Boolean).join(" — ");
     return `<div class="device-card ${cls}${r.key === state.consoleKey ? " picked" : ""}" ` +
       `data-key="${esc(r.key)}" tabindex="0" role="button">` +
       `<div class="device-top"><span class="device-host" title="${esc(label)}">${esc(label)}</span>` +
       `<span class="phase ${pcls}">${esc(phase)}</span></div>` +
-      `<div class="device-detail" title="${esc(r.detail)}">${esc(r.detail || "")}</div>` +
+      `<div class="device-detail" title="${esc(detailTitle)}">${esc(detail)}</div>` +
       `<div class="device-meta"><span class="mono" title="${esc(meta)}">${esc(meta || "—")}</span>` +
       `<span>${clockText(r.elapsed || 0)}</span></div>` +
       `<div class="device-bar"><i style="width:${pct}%"></i></div></div>`;
@@ -1008,6 +1013,100 @@ async function speedProbe() {
       `</tr></thead><tbody>${rows}</tbody></table></div>`);
   } catch (err) { toast("Probe: " + err.message, "bad"); }
   finally { btn.disabled = false; btn.textContent = "Speed probe"; }
+}
+
+async function renderDiagnostics() {
+  const card = $("#diag-card");
+  if (!card) return;
+  try {
+    const d = await api("/api/diagnostics");
+    const rows = d.devices || [];
+    if (!rows.length) {
+      card.style.display = "none";
+      return;
+    }
+    card.style.display = "";
+    const counts = Object.entries(d.counts || {})
+      .map(([code, count]) => `${code} ${count}`).join(" · ");
+    $("#diag-summary").textContent = `${rows.length} device(s) · ${counts}`;
+    $("#diag-body").innerHTML = rows.map(r =>
+      `<tr><td>${esc(r.hostname || r.key)} ` +
+      `<span class="muted mono">${esc(r.ip || "")}</span></td>` +
+      `<td><span class="tag ${r.status === "FAILED" ? "tag-bad" : ""}">` +
+      `${esc(r.status)}</span></td>` +
+      `<td class="mono diag-err">${esc(r.error || "")}</td>` +
+      `<td class="warn-text">${esc(r.cause || "")}</td>` +
+      `<td>${esc(r.action || "")}</td></tr>`).join("");
+  } catch (err) {
+    card.style.display = "none";
+  }
+}
+
+async function runAudit() {
+  const picked = pickedDevices();
+  const ticked = selectedLocations();
+  const body = picked.length ? { devices: picked } : { locations: ticked };
+  if (!picked.length && !ticked.length) {
+    toast("Pick a location or devices first", "warn");
+    return;
+  }
+  const btn = $("#audit-run");
+  btn.disabled = true;
+  btn.textContent = "Auditing…";
+  try {
+    const d = await api("/api/audit", { body });
+    const s = d.summary || {};
+    const chips = [
+      `${s.total} device(s)`,
+      `${s.needs_upgrade} need upgrade`,
+      `${s.on_target} on target`,
+      `${s.errors} error(s)`,
+      `${s.missing_image} image missing`,
+      `${s.low_space} low space`,
+    ].concat(s.duplicates ? [`${s.duplicates} duplicate`] : []);
+    const rows = (d.rows || []).map(r => {
+      const diag = r.diagnosis || {};
+      const state = r.error ? `<span class="tag tag-bad">${esc(diag.cause || "error")}</span>`
+        : (r.on_target ? '<span class="tag tag-ok">ready · on target</span>'
+                       : '<span class="tag tag-ok">ready</span>');
+      const space = r.space_ok === false ? '<span class="tag tag-bad">low</span>'
+        : (r.space_ok ? '<span class="tag tag-ok">ok</span>' : "—");
+      return `<tr><td>${esc(r.hostname)} <span class="muted mono">${esc(r.ip)}</span>` +
+        (r.duplicate ? ' <span class="tag tag-bad">duplicate</span>' : "") + `</td>` +
+        `<td>${esc(r.model || "—")}</td><td class="mono">${esc(r.version || "—")}</td>` +
+        `<td class="mono">${esc(r.target || "—")}</td>` +
+        `<td>${r.image_present ? "yes" : "no"}</td>` +
+        `<td>${space}</td><td>${state}</td>` +
+        `<td class="muted">${esc(diag.action || r.error || "")}</td></tr>`;
+    }).join("");
+    openModal("Site audit — read-only",
+      `<div class="chip-row">${chips.map(c => `<span class="chip static">${esc(c)}</span>`).join("")}</div>` +
+      `<div class="hint">Nothing was changed on the switches. Audited ${esc(s.at || "")}.</div>` +
+      `<div class="table-wrap"><table class="table"><thead><tr>` +
+      `<th>Device</th><th>Model</th><th>Version</th><th>Target</th>` +
+      `<th>Image</th><th>Space</th><th>Result</th><th>Note</th>` +
+      `</tr></thead><tbody>${rows}</tbody></table></div>`,
+      `<button class="btn btn-primary" id="audit-excel">Export Excel</button>`);
+    document.getElementById("audit-excel").addEventListener("click", auditExcel);
+  } catch (err) {
+    toast("Audit: " + err.message, "bad");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Site audit";
+  }
+}
+
+async function auditExcel() {
+  try {
+    const d = await api("/api/audit/excel", { body: {} });
+    const a = document.createElement("a");
+    a.href = "/api/reports/file?name=" + encodeURIComponent(d.name);
+    a.download = d.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast(`Audit workbook: ${d.devices} device(s)`, "ok");
+  } catch (err) { toast("Excel: " + err.message, "bad"); }
 }
 
 async function loadKitLocations() {
@@ -2271,6 +2370,8 @@ function wire() {
 
   $("#preflight-run").addEventListener("click", runPreflight);
   $("#preflight-probe").addEventListener("click", speedProbe);
+  $("#audit-run").addEventListener("click", runAudit);
+  $("#diag-refresh").addEventListener("click", renderDiagnostics);
   $("#run-resume").addEventListener("click", resumeRun);
   $("#run-rollback").addEventListener("click", rollbackWave);
   $("#run-excel").addEventListener("click", excelReport);

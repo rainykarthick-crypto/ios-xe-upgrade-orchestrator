@@ -8,6 +8,10 @@ Write-Host "Building IOSXE-Upgrade-Orchestrator.exe..."
 python -m PyInstaller --noconfirm --clean --onefile --console --name IOSXE-Upgrade-Orchestrator `
     --add-data "static;static" `
     --add-data "tools;tools" `
+    --exclude-module tkinter `
+    --exclude-module unittest `
+    --exclude-module pydoc `
+    --exclude-module doctest `
     --hidden-import orchestrator `
     --hidden-import tftp_server `
     --hidden-import ftp_server `

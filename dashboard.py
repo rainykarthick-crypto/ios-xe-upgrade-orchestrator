@@ -412,6 +412,184 @@ def run_summary() -> Dict[str, Any]:
     }
 
 
+AUDIT: Dict[str, Any] = {"at": 0.0, "data": None}
+
+
+def _audit_one(dev: Any, user: str, pw: str, enable: str) -> Dict[str, Any]:
+    """One read-only device check for the site audit (no config changes)."""
+    row: Dict[str, Any] = {"hostname": dev.hostname, "ip": dev.ip,
+                           "location": dev.location or "adhoc", "model": "",
+                           "version": "", "target": "", "image": "",
+                           "image_present": False, "on_target": None,
+                           "members": 1, "free_bytes": None, "needed_bytes": None,
+                           "space_ok": None, "error": "", "duplicate": ""}
+    if not orch.ssh_reachable(dev.ip):
+        row["error"] = "unreachable on tcp/22"
+        return row
+    conn = None
+    try:
+        conn = orch.do_connect(dev.ip, dev.hostname, user, pw, enable)
+        info = orch.precheck_device(conn, dev.hostname, dev.ip)
+        row.update({
+            "model": info.get("model", ""), "version": info.get("version", ""),
+            "target": info.get("target", ""), "image": info.get("fw_file", ""),
+            "image_present": bool(info.get("fw_file")
+                                  and (base_path() / "firmware" / info["fw_file"]).exists()),
+            "on_target": bool(info.get("on_target")),
+            "members": info.get("members", 1),
+            "free_bytes": info.get("free_bytes"),
+            "needed_bytes": info.get("needed_bytes"),
+            "space_ok": (None if info.get("free_bytes") is None
+                         else info["free_bytes"] >= (info.get("needed_bytes") or 0)),
+        })
+        if not info.get("ok"):
+            row["error"] = info.get("error") or "pre-check failed"
+    except Exception as exc:
+        row["error"] = orch.classify_connect_error(exc) or \
+            "%s: %s" % (type(exc).__name__, exc)
+    finally:
+        orch._disconnect(conn)
+    return row
+
+
+def site_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Read-only health pass over a location; nothing on the switches changes."""
+    devices = devices_from_payload(payload)
+    if not devices:
+        raise ApiError(400, "no devices selected")
+    user, pw, enable = credentials_from(payload)
+    if not user or not pw:
+        raise ApiError(400, "SSH username and password are required")
+    apply_base()
+    saved_purge = orch.AUTO_PURGE_STALE
+    orch.AUTO_PURGE_STALE = False          # an audit must not purge anything
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            rows = list(pool.map(lambda dev: _audit_one(dev, user, pw, enable),
+                                 devices))
+    finally:
+        orch.AUTO_PURGE_STALE = saved_purge
+
+    name_counts: Dict[str, int] = {}
+    ip_counts: Dict[str, int] = {}
+    for row in rows:
+        name_counts[row["hostname"]] = name_counts.get(row["hostname"], 0) + 1
+        ip_counts[row["ip"]] = ip_counts.get(row["ip"], 0) + 1
+    for row in rows:
+        if name_counts[row["hostname"]] > 1:
+            row["duplicate"] = "name"
+        elif ip_counts[row["ip"]] > 1:
+            row["duplicate"] = "ip"
+        row["diagnosis"] = orch.diagnose_error(row["error"])
+    rows.sort(key=lambda r: (bool(r["error"]), str(r["hostname"])))
+
+    summary = {
+        "total": len(rows),
+        "reachable": sum(1 for r in rows if not r["error"]
+                         or r["diagnosis"].get("code") not in ("unreachable", "auth")),
+        "on_target": sum(1 for r in rows if r["on_target"]),
+        "needs_upgrade": sum(1 for r in rows if r["on_target"] is False),
+        "errors": sum(1 for r in rows if r["error"]),
+        "missing_image": sum(1 for r in rows if not r["image_present"]),
+        "low_space": sum(1 for r in rows if r["space_ok"] is False),
+        "duplicates": sum(1 for r in rows if r["duplicate"]),
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    data = {"rows": rows, "summary": summary}
+    AUDIT.update({"at": time.time(), "data": data})
+    add_event("INFO", "site audit: %d device(s), %d error(s), %d need an upgrade"
+              % (summary["total"], summary["errors"], summary["needs_upgrade"]))
+    return data
+
+
+def audit_excel() -> Dict[str, Any]:
+    """Workbook of the last site audit."""
+    data = AUDIT.get("data")
+    if not data:
+        raise ApiError(400, "run a site audit first")
+    try:
+        import openpyxl
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+    except Exception:
+        raise ApiError(400, "openpyxl is required to write .xlsx files")
+    apply_base()
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Audit"
+    head_font = Font(name="Roboto", size=10, bold=True, color="FFFFFF")
+    body_font = Font(name="Roboto", size=10)
+    head_fill = PatternFill("solid", fgColor="1F3864")
+    columns = ["Host", "IP", "Location", "Model", "Version", "Target",
+               "On target", "Image on disk", "Free MB", "Needed MB", "Space",
+               "Duplicate", "Result", "Cause", "What to do"]
+    ws.append(columns)
+    for cell in ws[1]:
+        cell.font = head_font
+        cell.fill = head_fill
+        cell.alignment = Alignment(horizontal="left")
+    for row in data["rows"]:
+        diag = row.get("diagnosis") or {}
+        ws.append([
+            row["hostname"], row["ip"], row["location"], row["model"],
+            row["version"], row["target"],
+            "" if row["on_target"] is None else ("yes" if row["on_target"] else "no"),
+            "yes" if row["image_present"] else "no",
+            (round(row["free_bytes"] / 1048576) if row["free_bytes"] else ""),
+            (round(row["needed_bytes"] / 1048576) if row["needed_bytes"] else ""),
+            "" if row["space_ok"] is None else ("ok" if row["space_ok"] else "low"),
+            row["duplicate"], row["error"] or "ready",
+            diag.get("cause", ""), diag.get("action", ""),
+        ])
+        for cell in ws[ws.max_row]:
+            cell.font = body_font
+    widths = [26, 15, 14, 22, 14, 12, 9, 12, 10, 11, 8, 10, 40, 30, 60]
+    for index, width in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(index)].width = width
+    ws.freeze_panes = "A2"
+    ws.oddFooter.left.text = "IOS-XE Upgrade Orchestrator %s" % orch.VERSION
+    ws.oddFooter.center.text = "site audit %s" % data["summary"]["at"]
+    ws.oddFooter.right.text = "Page &P of &N"
+    path = base_path() / "reports" / ("audit_%s.xlsx"
+                                      % time.strftime("%Y%m%d_%H%M%S"))
+    wb.save(str(path))
+    add_event("INFO", "audit workbook written: %s" % path.name)
+    return {"name": path.name, "path": str(path), "devices": len(data["rows"])}
+
+
+def _diagnose_records(records: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]],
+                                                              Dict[str, int]]:
+    rows: List[Dict[str, Any]] = []
+    counts: Dict[str, int] = {}
+    for rec in records:
+        status = str(rec.get("status") or "")
+        if status not in ("FAILED", "SKIPPED"):
+            continue
+        error = str(rec.get("error") or "")
+        diag = orch.diagnose_error(error) or {"code": "skipped", "cause": "Skipped",
+                                              "action": ""}
+        rows.append({"hostname": rec.get("device_name") or rec.get("hostname"),
+                     "key": rec.get("hostname"), "ip": rec.get("ip"),
+                     "status": status, "error": error,
+                     "code": diag.get("code"), "cause": diag.get("cause"),
+                     "action": diag.get("action")})
+        counts[diag.get("code") or "other"] = counts.get(diag.get("code") or "other", 0) + 1
+    rows.sort(key=lambda r: (r["status"] != "FAILED", str(r["hostname"])))
+    return rows, counts
+
+
+def diagnostics_rows() -> Dict[str, Any]:
+    """Every failed or skipped device with a cause and a next step."""
+    with orch.RUN_RECORDS_LOCK:
+        records = [dict(rec) for rec in orch.RUN_RECORDS.values()]
+    rows, counts = _diagnose_records(records)
+    if not rows:
+        _, report_records = last_run_records()
+        rows, counts = _diagnose_records(report_records)
+    return {"devices": rows, "counts": counts}
+
+
 def state_rows() -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     now = time.time()
@@ -429,6 +607,8 @@ def state_rows() -> List[Dict[str, Any]]:
             "target_version": rec.get("target_version", ""),
             "phase": st.get("phase", "QUEUE"),
             "detail": st.get("detail", "") or "",
+            "error": rec.get("error", "") or "",
+            "diagnosis": orch.diagnose_error(rec.get("error", "")),
             "pct": st.get("pct"),
             "elapsed": int(now - st.get("start", now)),
             "log": list(st.get("log") or [])[-60:],
@@ -438,7 +618,10 @@ def state_rows() -> List[Dict[str, Any]]:
 
 
 def record_rows() -> List[Dict[str, Any]]:
-    return sorted(orch.snapshot_records(), key=lambda r: r.get("hostname", ""))
+    rows = sorted(orch.snapshot_records(), key=lambda r: r.get("hostname", ""))
+    for row in rows:
+        row["diagnosis"] = orch.diagnose_error(row.get("error", ""))
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -2464,6 +2647,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/compliance":
             self._send_json(200, compliance_rows())
             return
+        if path == "/api/diagnostics":
+            self._send_json(200, diagnostics_rows())
+            return
         if path == "/api/rollout":
             location = (parse_qs(parsed.query).get("location") or [""])[0]
             apply_base()
@@ -2601,6 +2787,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/preflight/probe":
             self._send_json(200, speed_probe(self._body()))
+            return
+        if path == "/api/audit":
+            self._send_json(200, site_audit(self._body()))
+            return
+        if path == "/api/audit/excel":
+            self._send_json(200, audit_excel())
             return
         if path == "/api/kit/export":
             self._send_json(200, export_site_kit(self._body()))

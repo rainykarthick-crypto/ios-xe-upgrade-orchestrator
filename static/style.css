@@ -516,6 +516,13 @@ select option { background: var(--panel); color: var(--text); }
 }
 .chip:hover { color: var(--text); border-color: var(--accent); }
 .chip.active { color: #fff; border-color: var(--accent); background: rgba(91, 140, 255, 0.16); }
+.chip.static { cursor: default; color: var(--text); border-color: var(--line-strong); }
+.chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.diag-err {
+  max-width: 340px; white-space: normal; font-size: 11px; color: #c9d2e3;
+  overflow-wrap: anywhere;
+}
+#diag-card .table td { vertical-align: top; }
 
 /* ---------------- topology map ---------------- */
 .map-wrap {

@@ -871,6 +871,50 @@ def check_kit_export() -> str:
     return True
 
 
+def check_site_audit() -> str:
+    """The audit is read-only and the diagnostics list explains failures."""
+    code, d = jpost("/api/audit", {"locations": ["Topo"]})
+    if code != 200:
+        return d.get("error", "audit failed")
+    rows = d.get("rows") or []
+    if len(rows) != 2:
+        return "audit returned %d row(s)" % len(rows)
+    core = next((r for r in rows if r["hostname"] == "TOPO-CORE-SW"), None)
+    if core is None:
+        return "audit lost the core switch"
+    if not core.get("model"):
+        return "audit did not read the model"
+    if core.get("on_target") is None:
+        return "audit did not decide on-target"
+    sim = REG.get("192.0.2.41")
+    if sim is not None and any("configure" in cmd.lower() for cmd in sim.commands):
+        return "audit entered configuration mode"
+    code, x = jpost("/api/audit/excel", {})
+    if code != 200:
+        return x.get("error", "audit excel failed")
+    if not Path(str(x.get("path") or "")).is_file():
+        return "audit workbook not written"
+    fake = TMP / "reports" / "Diag_20990102_000000.json"
+    fake.write_text(json.dumps({"run_id": "20990102_000000", "devices": [
+        {"hostname": "Switch_192.0.2.31", "ip": "192.0.2.31", "location": "Smoke",
+         "status": "FAILED", "error": "unreachable on tcp/22"}]}), encoding="utf-8")
+    try:
+        diag = jget("/api/diagnostics")
+    finally:
+        try:
+            fake.unlink()
+        except OSError:
+            pass
+    devices = diag.get("devices") or []
+    if not devices:
+        return "diagnostics is empty with a failed device on record"
+    if devices[0].get("cause") != "No SSH answer":
+        return "diagnosis cause %r" % devices[0].get("cause")
+    if not devices[0].get("action"):
+        return "diagnosis has no next step"
+    return True
+
+
 def check_logs() -> str:
     d = jget("/api/logs?since=0")
     if not d.get("events"):
@@ -1662,6 +1706,7 @@ check("approval gate and change window", check_approval_and_window)
 check("resume unfinished devices", check_resume)
 check("excel report workbook", check_excel_report)
 check("site kit export", check_kit_export)
+check("site audit and diagnostics", check_site_audit)
 check("config backup diff and restore", check_config_tools)
 check("activity log stream", check_logs)
 check("API token enforcement", check_auth_token)
