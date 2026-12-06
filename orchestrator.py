@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.8.4"
+VERSION = "1.8.5"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -4835,17 +4835,26 @@ def install_worker(dev: Device, user: str, pw: str, transfer_result: Dict[str, A
 # ===========================================================================
 #  REPORTS, ROLLBACK DOC, CHECKPOINTS
 # ===========================================================================
+def _csv_safe(value: Any) -> Any:
+    """Neutralise spreadsheet formulas in device-controlled report cells."""
+    text = "" if value is None else str(value)
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r", "\n"):
+        return "'" + text
+    return text
+
+
 def write_location_reports(location: str, records: List[Dict[str, Any]],
                            revert_report: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
     _ensure_dir(REPORT_DIR)
-    csv_path = REPORT_DIR / ("%s_%s.csv" % (location, RUN_ID))
-    json_path = REPORT_DIR / ("%s_%s.json" % (location, RUN_ID))
+    safe_location = _safe_path_part(location or "adhoc")
+    csv_path = REPORT_DIR / ("%s_%s.csv" % (safe_location, RUN_ID))
+    json_path = REPORT_DIR / ("%s_%s.json" % (safe_location, RUN_ID))
     try:
         with open(csv_path, "w", encoding="utf-8", newline="") as fh:
             writer = csv.DictWriter(fh, fieldnames=RECORD_FIELDS, extrasaction="ignore")
             writer.writeheader()
             for rec in records:
-                writer.writerow({k: rec.get(k, "") for k in RECORD_FIELDS})
+                writer.writerow({k: _csv_safe(rec.get(k, "")) for k in RECORD_FIELDS})
     except Exception as exc:
         log_master("ERROR", "csv report failed for %s: %s" % (location, exc))
     payload = {
@@ -4869,7 +4878,7 @@ def write_location_reports(location: str, records: List[Dict[str, Any]],
     except Exception as exc:
         log_master("ERROR", "json report failed for %s: %s" % (location, exc))
 
-    html_path = REPORT_DIR / ("%s_%s.html" % (location, RUN_ID))
+    html_path = REPORT_DIR / ("%s_%s.html" % (safe_location, RUN_ID))
     try:
         rows = []
         for rec in records:
@@ -4912,7 +4921,8 @@ def write_location_reports(location: str, records: List[Dict[str, Any]],
 
 
 def write_rollback_doc(location: str, records: List[Dict[str, Any]]) -> str:
-    path = LOG_DIR / ("ROLLBACK_%s_%s.txt" % (location, RUN_ID))
+    path = LOG_DIR / ("ROLLBACK_%s_%s.txt"
+                      % (_safe_path_part(location or "adhoc"), RUN_ID))
     lines = [
         "MANUAL ROLLBACK PROCEDURE -- %s -- run %s" % (location, RUN_ID),
         "=" * 78,
@@ -4961,7 +4971,8 @@ def write_rollback_doc(location: str, records: List[Dict[str, Any]]) -> str:
 def save_checkpoint(location: str, records: List[Dict[str, Any]]) -> None:
     try:
         _ensure_dir(CHECKPOINT_DIR)
-        path = CHECKPOINT_DIR / ("%s.json" % location)
+        path = CHECKPOINT_DIR / ("%s.json"
+                                 % _safe_path_part(location or "adhoc"))
         payload = {"run_id": RUN_ID, "location": location,
                    "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
                    "done": [r["hostname"] for r in records if r.get("status") == "DONE"],
@@ -4983,7 +4994,8 @@ def touch_device_checkpoint(location: str, host: str, stage: str, error: str = "
         return
     try:
         _ensure_dir(CHECKPOINT_DIR)
-        path = CHECKPOINT_DIR / ("%s.json" % location)
+        path = CHECKPOINT_DIR / ("%s.json"
+                                 % _safe_path_part(location or "adhoc"))
         with _CKPT_LOCK:
             data: Dict[str, Any] = {}
             if path.exists():
@@ -5012,7 +5024,7 @@ def touch_device_checkpoint(location: str, host: str, stage: str, error: str = "
 
 
 def load_checkpoint(location: str) -> Dict[str, Any]:
-    path = CHECKPOINT_DIR / ("%s.json" % location)
+    path = CHECKPOINT_DIR / ("%s.json" % _safe_path_part(location or "adhoc"))
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -6567,6 +6579,13 @@ def run_validation(verbose: bool = True) -> int:
         set_system_awake(False)
         return "SetThreadExecutionState" in inspect.getsource(set_system_awake)
 
+    def t_csv_injection_guard() -> bool:
+        return (_csv_safe("=cmd|' /c calc'!A0").startswith("'")
+                and _csv_safe("+1").startswith("'")
+                and _csv_safe("SW1") == "SW1"
+                and _csv_safe(17) == "17")
+
+    add("csv formula guard", t_csv_injection_guard)
     add("keeps the system awake", t_keep_awake)
     add("wave barrier before reload", t_wave_barrier)
     add("topology hop depth", t_topology_hops)

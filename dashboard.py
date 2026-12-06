@@ -953,7 +953,12 @@ def apply_inventory(payload: Dict[str, Any]) -> Dict[str, Any]:
             path.replace(path.with_suffix(".txt.bak"))
         with open(path, "w", encoding="utf-8") as fh:
             for dev in devices:
-                fh.write("%s=%s\n" % (dev.get("hostname", ""), dev.get("ip", "")))
+                host = str(dev.get("hostname") or "").strip()
+                ip = str(dev.get("ip") or "").strip()
+                if (not host or any(ch in host for ch in "=\r\n\t")
+                        or not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip)):
+                    continue
+                fh.write("%s=%s\n" % (host, ip))
         written.append(path.name)
     add_event("INFO", "inventory imported: %s" % (", ".join(written) or "nothing"))
     return {"written": written}
@@ -1833,8 +1838,8 @@ def collected_rows() -> List[Dict[str, Any]]:
 #  Outbound notification
 # ---------------------------------------------------------------------------
 def notify(event: str, payload: Dict[str, Any]) -> None:
-    url = SETTINGS.get("webhook_url")
-    if not url:
+    url = str(SETTINGS.get("webhook_url") or "")
+    if not url.lower().startswith(("http://", "https://")):
         return
     body = dict(payload)
     body.update({"event": event, "run": RUN.get("id", ""),
@@ -2186,6 +2191,10 @@ class Handler(BaseHTTPRequestHandler):
     def _discard(self, length: int) -> None:
         """Drain an unread body so keep-alive stays in sync."""
         remaining = max(0, int(length))
+        if remaining > 4 * 1024 * 1024:
+            # A forged length is not worth reading; drop the connection.
+            self.close_connection = True
+            return
         while remaining > 0:
             chunk = self.rfile.read(min(1024 * 256, remaining))
             if not chunk:

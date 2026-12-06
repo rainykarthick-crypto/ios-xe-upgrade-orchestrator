@@ -730,6 +730,25 @@ def check_summary() -> str:
     return True
 
 
+def check_report_paths() -> str:
+    """A crafted location name must not write reports outside reports/."""
+    orch.transfer_firmware = fake_transfer_scp
+    code, d = jpost("/api/run", {
+        "devices": [{"hostname": "SMOKE-SW1", "ip": "192.0.2.31",
+                     "location": "../escape"}],
+        "method": "scp", "dry_run": True, "verify_hash": False})
+    if code != 200:
+        return d.get("error", "dry-run failed to start")
+    if not wait_run():
+        return "dry-run did not finish"
+    outside = list(TMP.glob("*escape*"))
+    if outside:
+        return "report escaped reports/: %s" % outside[0].name
+    if not list((TMP / "reports").glob("*escape*")):
+        return "report not written at all"
+    return True
+
+
 def check_skip_on_target() -> str:
     """A switch already on the target must not be transferred or reloaded."""
     calls = {"n": 0}
@@ -1553,6 +1572,7 @@ check("config backup diff and restore", check_config_tools)
 check("activity log stream", check_logs)
 check("API token enforcement", check_auth_token)
 check("CSRF and response hardening", check_security)
+check("report paths stay inside reports/", check_report_paths)
 check("keep-alive POST handling", check_keepalive_posts)
 
 print()
