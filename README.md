@@ -49,7 +49,8 @@ created next to the executable on first run.
   run starts, and switches with the same name are kept apart by IP
 
 **Change control**
-- Rollout order: access switches first, distribution, core last
+- Rollout order: switches farthest from the core first (LLDP/CDP depth from
+  the pre-scan), then distribution, core last
 - One switch reloads at a time by default, so a parent reboot never takes
   downstream switches offline mid-run; raise it on the Transfers page
 - Manual tier override per device, saved per location

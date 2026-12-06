@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -2904,6 +2904,37 @@ def _one_line(text: Any, limit: int = 200) -> str:
     return flat[:limit]
 
 
+def assign_topology_hops(devices: List[Any]) -> None:
+    """Depth from the core, using the neighbours the pre-scan saw."""
+    by_name = {dev.hostname.upper(): dev for dev in devices}
+    by_short: Dict[str, Any] = {}
+    for dev in devices:
+        by_short.setdefault(dev.hostname.split(".")[0].upper(), dev)
+    graph: Dict[str, set] = {dev.hostname.upper(): set() for dev in devices}
+    for dev in devices:
+        for name in getattr(dev, "neighbours", None) or []:
+            other = by_name.get(name.upper()) or by_short.get(name.split(".")[0].upper())
+            if other is not None and other is not dev:
+                graph[dev.hostname.upper()].add(other.hostname.upper())
+                graph[other.hostname.upper()].add(dev.hostname.upper())
+    roots = [dev.hostname.upper() for dev in devices if device_tier_auto(dev) == 2]
+    if not roots and graph:
+        roots = [max(graph, key=lambda key: len(graph[key]))]
+    distance: Dict[str, Optional[int]] = {key: None for key in graph}
+    queue: deque = deque()
+    for root in roots:
+        distance[root] = 0
+        queue.append(root)
+    while queue:
+        current = queue.popleft()
+        for nxt in graph.get(current, ()):
+            if distance.get(nxt) is None:
+                distance[nxt] = (distance[current] or 0) + 1
+                queue.append(nxt)
+    for dev in devices:
+        dev.hop = distance.get(dev.hostname.upper())
+
+
 def peek_device(ip: str, host: str, user: str, pw: str,
                 enable_pw: str = "") -> Dict[str, Any]:
     """Cheap read-only sweep used by --check and the model pre-scan.
@@ -2929,6 +2960,11 @@ def peek_device(ip: str, host: str, user: str, pw: str,
         result["model"] = parse_model(ver_out)
         if not result["version"]:
             result["error"] = "could not parse version"
+        lldp = _sh(conn, "show lldp neighbors detail", 60, host)
+        cdp = _sh(conn, "show cdp neighbors detail", 60, host)
+        result["neighbours"] = [item["remote"] for item in merge_neighbours(
+            ("lldp", parse_lldp_detail(lldp)), ("cdp", parse_cdp_detail(cdp)))
+            if item["remote"].upper() != host.upper()]
     except Exception as exc:
         result["error"] = classify_connect_error(exc) or \
             _one_line("%s: %s" % (type(exc).__name__, exc))
@@ -4975,17 +5011,27 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
     try:
         aborted = False
         if STAGED_ROLLOUT:
-            waves: Dict[int, List[Any]] = {}
-            for dev in targets:
-                waves.setdefault(device_tier(dev), []).append(dev)
-            for tier in sorted(waves):
+            def _wave_key(dev: Any) -> Tuple[int, int]:
+                hop = getattr(dev, "hop", None)
+                return (device_tier(dev), -(hop if hop is not None else -1))
+
+            batches: List[Tuple[Tuple[int, int], List[Any]]] = []
+            for dev in sorted(targets, key=lambda item: (_wave_key(item), item.hostname)):
+                key = _wave_key(dev)
+                if not batches or batches[-1][0] != key:
+                    batches.append((key, [dev]))
+                else:
+                    batches[-1][1].append(dev)
+            for (tier, neg_hop), batch in batches:
                 if SHUTDOWN_REQ.is_set():
                     break
                 name = TIER_NAMES.get(tier, str(tier))
-                log_master("INFO", "location %s: %s wave (%d device(s))"
-                           % (location, name, len(waves[tier])))
-                _safe_print("  %s: %s wave - %d device(s)" % (location, name, len(waves[tier])))
-                aborted = _run_batch(waves[tier])
+                suffix = "" if neg_hop > 0 else " (hop %d)" % -neg_hop
+                log_master("INFO", "location %s: %s wave%s (%d device(s))"
+                           % (location, name, suffix, len(batch)))
+                _safe_print("  %s: %s wave%s - %d device(s)"
+                            % (location, name, suffix, len(batch)))
+                aborted = _run_batch(batch)
                 if aborted:
                     break
         else:
@@ -5214,6 +5260,9 @@ def prescan_models(devices: List[Device], ctx: RunCtx) -> Dict[str, Dict[str, An
                                dev.start_version, info.get("model", "") or info.get("error", "")))
             if SHUTDOWN_REQ.is_set() and not done:
                 break
+    for dev in devices:
+        dev.neighbours = (out.get(dev_key(dev)) or {}).get("neighbours") or []
+    assign_topology_hops(devices)
     return out
 
 
@@ -6241,6 +6290,17 @@ def run_validation(verbose: bool = True) -> int:
         finally:
             MAX_CONCURRENT_REBOOTS, REBOOT_GATE = saved
 
+    def t_topology_hops() -> bool:
+        core = Device(hostname="CORE", ip="10.0.0.1")
+        acc1 = Device(hostname="ACC1", ip="10.0.0.2")
+        acc2 = Device(hostname="ACC2", ip="10.0.0.3")
+        core.neighbours = ["ACC1"]
+        acc1.neighbours = ["CORE", "ACC2"]
+        acc2.neighbours = ["ACC1"]
+        assign_topology_hops([core, acc1, acc2])
+        return (core.hop, acc1.hop, acc2.hop) == (0, 1, 2)
+
+    add("topology hop depth", t_topology_hops)
     add("ssh bulk tuning tiers", t_ssh_bulk_tiers)
     add("ssh bulk revert", t_ssh_bulk_revert)
     add("reboot gate holds one slot", t_reboot_gate_limit)
