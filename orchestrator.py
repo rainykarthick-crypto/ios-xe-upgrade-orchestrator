@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -5011,6 +5011,42 @@ def _run_transfer_phase(devices: List[Device], ctx: RunCtx, workers: int,
     return completed
 
 
+def _adjacency_for(devices: List[Any]) -> Dict[str, set]:
+    """Direct switch-to-switch links among the devices of this run."""
+    by_name = {dev.hostname.upper(): dev_key(dev) for dev in devices}
+    by_short: Dict[str, str] = {}
+    for dev in devices:
+        by_short.setdefault(dev.hostname.split(".")[0].upper(), dev_key(dev))
+    adjacency: Dict[str, set] = {dev_key(dev): set() for dev in devices}
+    for dev in devices:
+        key = dev_key(dev)
+        for name in getattr(dev, "neighbours", None) or []:
+            other = by_name.get(name.upper()) or by_short.get(name.split(".")[0].upper())
+            if other and other != key:
+                adjacency[key].add(other)
+                adjacency.setdefault(other, set()).add(key)
+    return adjacency
+
+
+def _independent_sets(pairs: List[Tuple[Any, Any]],
+                      adjacency: Dict[str, set]) -> List[List[Tuple[Any, Any]]]:
+    """Split a wave into groups with no direct link between members.
+
+    Switches in one group can transfer, verify and reload at the same time
+    without cutting each other off; a parent and its child never share a group.
+    """
+    groups: List[List[Tuple[Any, Any]]] = []
+    for dev, tres in pairs:
+        neighbours = adjacency.get(dev_key(dev), set())
+        for group in groups:
+            if all(dev_key(other) not in neighbours for other, _ in group):
+                group.append((dev, tres))
+                break
+        else:
+            groups.append([(dev, tres)])
+    return groups
+
+
 def _await_barrier(barrier: Any) -> None:
     """Hold a switch at the wave barrier until its siblings finish MD5."""
     if barrier is None:
@@ -5050,15 +5086,28 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
     results: List[Tuple[Any, ...]] = []
     ifut: Dict[Any, Any] = {}
     install_pool = ThreadPoolExecutor(max_workers=INSTALL_WORKERS, thread_name_prefix="install")
-    def _submit_installs(pairs: List[Tuple[Any, Any]]) -> None:
-        """Queue the wave's installs together; MD5 acts as the barrier."""
-        ready = [(dev, tres) for dev, tres in pairs if tres.get("ok") and not tres.get("dry_run")]
-        barrier = threading.Barrier(len(ready)) if len(ready) > 1 else None
-        for dev, tres in sorted(ready,
-                                key=lambda item: -(getattr(item[0], "hop", None) or -1)):
-            fut2 = install_pool.submit(install_worker, dev, ctx.user, ctx.pw, tres,
-                                       location, ctx.enable_pw, barrier)
-            ifut[fut2] = dev
+    adjacency = _adjacency_for(targets)
+
+    def _install_pairs(pairs: List[Tuple[Any, Any]]) -> None:
+        """Install in topology-safe groups, as many at once as the workers allow."""
+        ready = [(dev, tres) for dev, tres in pairs
+                 if tres.get("ok") and not tres.get("dry_run")]
+        ready.sort(key=lambda item: -(getattr(item[0], "hop", None) or -1))
+        if not ready:
+            return
+        for group in _independent_sets(ready, adjacency):
+            if SHUTDOWN_REQ.is_set():
+                return
+            log_master("INFO", "location %s: install group of %d (no shared link)"
+                       % (location, len(group)))
+            barrier = threading.Barrier(len(group)) if len(group) > 1 else None
+            for dev, tres in group:
+                fut2 = install_pool.submit(install_worker, dev, ctx.user, ctx.pw, tres,
+                                           location, ctx.enable_pw, barrier)
+                ifut[fut2] = dev
+            _collect_install_futures(ifut, results, location)
+            if _abort_gate(results, location):
+                return
 
     def _run_batch(batch: List[Any]) -> bool:
         """One rollout wave: transfer + verify the whole wave, then reload."""
@@ -5067,18 +5116,16 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
         small = [d for d in batch if not is_large_model(d.model_hint)]
         large = [d for d in batch if is_large_model(d.model_hint)]
         if SERIAL_TRANSFER_LARGE_MODELS and large:
-            _submit_installs(_run_transfer_phase(small, ctx, TRANSFER_SLOTS, results))
-            _collect_install_futures(ifut, results, location)
+            _install_pairs(_run_transfer_phase(small, ctx, TRANSFER_SLOTS, results))
             if _abort_gate(results, location):
                 for dev in large:
                     update_record(dev_key(dev), status="SKIPPED", error="abort gate tripped")
                     set_phase(dev_key(dev), "SKIPPED", "abort gate")
                     results.append((False, dev, "abort gate tripped", 0.0, {}))
                 return True
-            _submit_installs(_run_transfer_phase(large, ctx, LARGE_MODEL_PARALLEL, results))
+            _install_pairs(_run_transfer_phase(large, ctx, LARGE_MODEL_PARALLEL, results))
         else:
-            _submit_installs(_run_transfer_phase(batch, ctx, TRANSFER_SLOTS, results))
-        _collect_install_futures(ifut, results, location)
+            _install_pairs(_run_transfer_phase(batch, ctx, TRANSFER_SLOTS, results))
         return _abort_gate(results, location)
 
     try:
@@ -5095,18 +5142,52 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
                     batches.append((key, [dev]))
                 else:
                     batches[-1][1].append(dev)
-            for (tier, neg_hop), batch in batches:
-                if SHUTDOWN_REQ.is_set():
-                    break
-                name = TIER_NAMES.get(tier, str(tier))
-                suffix = "" if neg_hop > 0 else " (hop %d)" % -neg_hop
-                log_master("INFO", "location %s: %s wave%s (%d device(s))"
-                           % (location, name, suffix, len(batch)))
-                _safe_print("  %s: %s wave%s - %d device(s)"
-                            % (location, name, suffix, len(batch)))
-                aborted = _run_batch(batch)
-                if aborted:
-                    break
+            if len(targets) <= 60:
+                # Small site: move every image first, so the link stays busy
+                # while the first waves install.  Large fleets keep the
+                # per-wave flow (holding hundreds of sessions is worse).
+                small = [d for d in targets if not is_large_model(d.model_hint)]
+                large = [d for d in targets if is_large_model(d.model_hint)]
+                ready: Dict[str, Tuple[Any, Any]] = {}
+                log_master("INFO", "location %s: transferring %d device(s) before the first reload"
+                           % (location, len(targets)))
+                _safe_print("  %s: transferring all %d device(s) first"
+                            % (location, len(targets)))
+                for dev, tres in _run_transfer_phase(small, ctx, TRANSFER_SLOTS, results):
+                    ready[dev_key(dev)] = (dev, tres)
+                for dev, tres in _run_transfer_phase(large, ctx, LARGE_MODEL_PARALLEL, results):
+                    ready[dev_key(dev)] = (dev, tres)
+                if _abort_gate(results, location):
+                    aborted = True
+                else:
+                    for (tier, neg_hop), batch in batches:
+                        if SHUTDOWN_REQ.is_set():
+                            break
+                        name = TIER_NAMES.get(tier, str(tier))
+                        suffix = "" if neg_hop > 0 else " (hop %d)" % -neg_hop
+                        log_master("INFO", "location %s: %s wave%s (%d device(s))"
+                                   % (location, name, suffix, len(batch)))
+                        _safe_print("  %s: %s wave%s - %d device(s)"
+                                    % (location, name, suffix, len(batch)))
+                        selected = [ready[dev_key(d)] for d in batch
+                                    if dev_key(d) in ready]
+                        _install_pairs(selected)
+                        if _abort_gate(results, location):
+                            aborted = True
+                            break
+            else:
+                for (tier, neg_hop), batch in batches:
+                    if SHUTDOWN_REQ.is_set():
+                        break
+                    name = TIER_NAMES.get(tier, str(tier))
+                    suffix = "" if neg_hop > 0 else " (hop %d)" % -neg_hop
+                    log_master("INFO", "location %s: %s wave%s (%d device(s))"
+                               % (location, name, suffix, len(batch)))
+                    _safe_print("  %s: %s wave%s - %d device(s)"
+                                % (location, name, suffix, len(batch)))
+                    aborted = _run_batch(batch)
+                    if aborted:
+                        break
         else:
             aborted = _run_batch(targets)
 
@@ -5131,8 +5212,7 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
             SHUTDOWN_REQ.wait(RETRY_DELAY_SEC)
             if SHUTDOWN_REQ.is_set():
                 break
-            _submit_installs(_run_transfer_phase(retry_devs, ctx, TRANSFER_SLOTS, results))
-            _collect_install_futures(ifut, results, location)
+            _install_pairs(_run_transfer_phase(retry_devs, ctx, TRANSFER_SLOTS, results))
     finally:
         install_pool.shutdown(wait=True)
 
@@ -6379,6 +6459,25 @@ def run_validation(verbose: bool = True) -> int:
 
     def t_wave_barrier() -> bool:
         return "threading.Barrier" in inspect.getsource(run_location)
+
+    def t_independent_sets() -> bool:
+        hub = Device(hostname="HUB", ip="10.0.0.10")
+        l1 = Device(hostname="LEAF1", ip="10.0.0.11")
+        l2 = Device(hostname="LEAF2", ip="10.0.0.12")
+        l3 = Device(hostname="LEAF3", ip="10.0.0.13")
+        hub.neighbours = ["LEAF1", "LEAF2", "LEAF3"]
+        for leaf in (l1, l2, l3):
+            leaf.neighbours = ["HUB"]
+        groups = _independent_sets(
+            [(hub, {}), (l1, {}), (l2, {}), (l3, {})],
+            _adjacency_for([hub, l1, l2, l3]))
+        if len(groups) != 2:
+            return False
+        hub_group = {dev_key(d) for d, _ in groups[0]}
+        leaf_group = {dev_key(d) for d, _ in groups[1]}
+        return hub_group == {"HUB"} and leaf_group == {"LEAF1", "LEAF2", "LEAF3"}
+
+    add("topology-safe install groups", t_independent_sets)
 
     add("auto transfer pulls over FTP", t_auto_transfer_method)
     add("wave barrier before reload", t_wave_barrier)

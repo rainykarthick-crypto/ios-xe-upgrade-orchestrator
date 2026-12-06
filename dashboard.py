@@ -94,7 +94,7 @@ RUN = {
 }
 SETTINGS = {
     "base": str(_default_base()),
-    "method": "scp",
+    "method": "auto",
     "tftp_port": 69,
     "verify_hash": True,
     "require_ticket": False,
