@@ -1345,7 +1345,7 @@ def check_ws3650_catalogue() -> str:
     row = next((m for m in d.get("models", []) if m["prefix"] == "WS-C3650"), None)
     if row is None:
         return "WS-C3650 missing from the catalogue"
-    if row["version"] != "16.12.12":
+    if row["version"] != "16.12.14":
         return "target %r" % row["version"]
     return True
 

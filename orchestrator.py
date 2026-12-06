@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.9.2"
+VERSION = "1.9.3"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -204,10 +204,10 @@ DEFAULT_LOCATIONS: List[str] = []
 #  "C9200CX"/"C9200L" are matched before the shorter "C9200" prefix.
 # ---------------------------------------------------------------------------
 MODEL_FIRMWARE_MAP: Tuple[Tuple[str, str, str], ...] = (
-    ("C1000", "c1000-universalk9-mz.152-7.E11.bin", "15.2(7)E11"),
+    ("C1000", "c1000-universalk9-mz.152-7.E13.bin", "15.2(7)E13"),
     ("WS-C2960X", "c2960x-universalk9-mz.152-7.E14.bin", CLASSIC_TARGET_VERSION),
-    ("WS-C3650", "cat3k_caa-universalk9.16.12.12.SPA.bin", "16.12.12"),
-    ("WS-C3850", "cat3k_caa-universalk9.16.12.12.SPA.bin", "16.12.12"),
+    ("WS-C3650", "cat3k_caa-universalk9.16.12.14.SPA.bin", "16.12.14"),
+    ("WS-C3850", "cat3k_caa-universalk9.16.12.14.SPA.bin", "16.12.14"),
     ("C9200CX", "cat9k_lite_iosxe.17.18.04.SPA.bin", "17.18.04"),
     ("C9200L", "cat9k_lite_iosxe.17.18.04.SPA.bin", "17.18.04"),
     ("C9200", "cat9k_lite_iosxe.17.18.04.SPA.bin", "17.18.04"),
@@ -216,7 +216,7 @@ MODEL_FIRMWARE_MAP: Tuple[Tuple[str, str, str], ...] = (
 )
 
 MODEL_FAMILY_MAP: Dict[str, Tuple[str, Optional[str]]] = {
-    "C1000": ("classic", ".152-7.E11"),
+    "C1000": ("classic", ".152-7.E13"),
     "WS-C2960X": ("classic", ".152-7.E14"),
     "WS-C3650": ("full", None),
     "WS-C3850": ("full", None),
@@ -1027,15 +1027,21 @@ def classify_install_syntax(ver_tuple: Any) -> Dict[str, Any]:
 
 
 def build_activate_cmds(fw_file: str, syntax: Dict[str, Any]) -> List[str]:
-    """Best-first list of activate commands for the given syntax decision."""
+    """Best-first list of activate commands for the given syntax decision.
+
+    ``prompt-level none`` is the automation form Cisco documents for 17.x; it
+    removes the reload confirmation so the state machine never has to guess a
+    prompt.  The plain form stays as the fallback for builds that reject it.
+    """
     file_form = "install activate file flash:%s" % fw_file
+    quiet_form = file_form + " prompt-level none"
     bare_form = "install activate"
     form = (syntax or {}).get("activate_form", "file")
     if form == "bare":
         return [bare_form]
     if form == "either":
-        return [file_form, bare_form]
-    return [file_form]
+        return [quiet_form, file_form, bare_form]
+    return [quiet_form, file_form]
 
 
 # ===========================================================================
@@ -6289,7 +6295,8 @@ def run_validation(verbose: bool = True) -> int:
 
     def t_build_file_activate() -> bool:
         cmds = build_activate_cmds("x.bin", {"activate_form": "file"})
-        return cmds == ["install activate file flash:x.bin"]
+        return (cmds[0] == "install activate file flash:x.bin prompt-level none"
+                and cmds[-1] == "install activate file flash:x.bin")
 
     def t_apply_service_locks() -> bool:
         src = inspect.getsource(apply_service_locks)
@@ -6630,7 +6637,7 @@ def run_validation(verbose: bool = True) -> int:
 
     def t_ws3650_mapping() -> bool:
         fw, ver = pick_firmware("WS-C3650-24TS-S")
-        return fw == "cat3k_caa-universalk9.16.12.12.SPA.bin" and ver == "16.12.12"
+        return fw == "cat3k_caa-universalk9.16.12.14.SPA.bin" and ver == "16.12.14"
 
     def t_flash_listing_parse() -> bool:
         sample = "  12  -rw-  40000000  Nov 29 2026 10:00:00  old.bin"
@@ -6768,7 +6775,12 @@ def run_validation(verbose: bool = True) -> int:
 
     def t_c1000_support() -> bool:
         fw, target = pick_firmware("C1000-48P-4G-L")
-        return fw.startswith("c1000-universalk9") and is_classic_ios("C1000-48P-4G-L")
+        return (fw == "c1000-universalk9-mz.152-7.E13.bin"
+                and target == "15.2(7)E13" and is_classic_ios("C1000-48P-4G-L"))
+
+    def t_3650_3850_target() -> bool:
+        return (pick_firmware("WS-C3650-24TS")[1] == "16.12.14"
+                and pick_firmware("WS-C3850-48P")[1] == "16.12.14")
 
     def t_hostname_parse() -> bool:
         return (parse_hostname("BSL-DADRA-MANIT-SW2 uptime is 4 days") == "BSL-DADRA-MANIT-SW2"
@@ -6779,6 +6791,7 @@ def run_validation(verbose: bool = True) -> int:
         return "_save_running_config" in src and "SYSTEM CONFIGURATION HAS BEEN MODIFIED" in src
 
     add("c1000 support", t_c1000_support)
+    add("3650/3850 target 16.12.14", t_3650_3850_target)
     add("hostname from show version", t_hostname_parse)
     add("config saved before install add", t_save_before_install)
     add("transfer stall watchdog", t_transfer_stall_watchdog)
