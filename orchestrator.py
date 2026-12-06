@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.10.1"
+VERSION = "1.10.2"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -801,9 +801,11 @@ _SAVE_RE = re.compile(r"\[(?:yes/no|y/n)\]\s*$", re.I)
 _YN_RE = re.compile(r"\[(?:y/n|yes/no|confirm)\]", re.I)
 _ACTIVATE_REJECT_RE = re.compile(
     r"(issu keyword|Invalid input|%\s*Invalid|rejected|not supported"
-    r"|%INSTALL-3-OPERATION_ERROR|incompatible)",
+    r"|%INSTALL-3-OPERATION_ERROR|incompatible"
+    r"|not valid file|cannot be handled)",
     re.I,
 )
+_INVALID_PACKAGE_RE = re.compile(r"(not valid file|cannot be handled)", re.I)
 
 
 def _trim1200(text: str) -> str:
@@ -2549,6 +2551,10 @@ DIAGNOSIS_RULES: Tuple[Tuple[str, str, str, str], ...] = (
      "Retry the transfer; the tool deletes the partial file and starts again."),
     ("cannot read flash entry", "transfer_incomplete", "Image missing on flash",
      "The transfer did not land; retry it, then check flash space on the switch."),
+    ("not valid file", "image_invalid", "The switch will not accept this image",
+     "Check it is the right image for the model (lite vs full), not renamed or partial, then re-upload it."),
+    ("cannot be handled", "image_invalid", "The switch will not accept this image",
+     "Check it is the right image for the model (lite vs full), not renamed or partial, then re-upload it."),
     ("scp sink did not acknowledge", "scp_rejected", "SCP refused by the switch",
      "Confirm `ip scp server enable`; the tool falls back to pscp and SFTP."),
     ("scp push failed", "scp_failed", "SCP push failed",
@@ -4325,6 +4331,7 @@ def run_state_machine(conn: Any, host: str, ip: str, user: str, pw: str,
 
         elif state == "ACTIVATABLE_INACTIVE":
             accepted = False
+            invalid_package = ""
             forms = build_activate_cmds(fw_file, syntax)
             for idx, cmd in enumerate(forms):
                 out, why = _send_long(conn, cmd, ACTIVATE_DEADLINE_SEC, host)
@@ -4332,6 +4339,11 @@ def run_state_machine(conn: Any, host: str, ip: str, user: str, pw: str,
                     conn = _fresh_conn(conn, host, ip, user, pw)
                     if conn is None:
                         return (False, "unreachable during activate", None)
+                    break
+                if why == "fastfail" and _INVALID_PACKAGE_RE.search(out or ""):
+                    # the install database knows the name but will not use the
+                    # file: clear both and fetch a fresh copy once
+                    invalid_package = _one_line(out, 200)
                     break
                 if why == "fastfail" and _ACTIVATE_REJECT_RE.search(out or ""):
                     dev_log(host, "WARN", "activate form rejected: %s" % cmd)
@@ -4341,6 +4353,27 @@ def run_state_machine(conn: Any, host: str, ip: str, user: str, pw: str,
                 else:
                     accepted = True
                 break
+            if invalid_package:
+                tries = st.get("invalid_package_tries", 0) + 1
+                st["invalid_package_tries"] = tries
+                if tries > 1:
+                    return (False, "the image %s is not accepted by the install CLI on "
+                                   "this switch (%s) — check that it is the correct "
+                                   "image for this model and not a renamed or partial "
+                                   "file" % (fw_file, invalid_package), conn)
+                dev_log(host, "WARN", "package unusable (%s); clearing it and fetching a "
+                                      "fresh copy" % invalid_package)
+                _send_long(conn, "install abort", 300, host)
+                _send_long(conn, "install remove inactive", 900, host)
+                try:
+                    delete_cmd = next((c for c in ("delete /force flash:%s" % fw_file,
+                                                   "delete /force flash:/%s" % fw_file)
+                                       if "rror" not in (_sh(conn, c, 120, host) or "")),
+                                      "delete /force flash:%s" % fw_file)
+                    dev_log(host, "INFO", "removed %s from flash (%s)" % (fw_file, delete_cmd))
+                except Exception:
+                    pass
+                return (False, "needs_transfer", conn)
             if not accepted:
                 st["attempts"] = st.get("attempts", 0) + 1
 
@@ -4717,7 +4750,9 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
         rec["target_version"] = dev.target
         rec["fw_file"] = dev.fw_file
         update_record(host, model=dev.model, start_version=dev.start_version,
-                      target_version=dev.target, fw_file=dev.fw_file)
+                      target_version=dev.target, fw_file=dev.fw_file,
+                      rollback_image=("" if is_classic_ios(dev.model)
+                                      else dev.start_version))
         if not pre.get("ok"):
             result["error"] = pre.get("error") or "precheck failed"
             update_record(host, status="FAILED", stage="PRE-CHECK",
@@ -6860,10 +6895,24 @@ def run_validation(verbose: bool = True) -> int:
             ("firmware missing locally: C:/x.bin", "image_missing"),
             ("stalled: no progress for 600 s", "stalled"),
             ("boot variable did not move to x.bin", "bootvar"),
+            ("%s is not valid file or cannot be handled by install CLI" % "x.bin",
+             "image_invalid"),
             ("something nobody predicted", "other"),
         ]
         return all(diagnose_error(err).get("code") == code for err, code in cases)
 
+    def t_invalid_package_recovery() -> bool:
+        src = inspect.getsource(run_state_machine)
+        return ("invalid_package_tries" in src and "_INVALID_PACKAGE_RE" in src
+                and bool(_INVALID_PACKAGE_RE.search("x is not valid file"))
+                and bool(_INVALID_PACKAGE_RE.search("cannot be handled by install CLI")))
+
+    def t_xe_rollback_record() -> bool:
+        src = inspect.getsource(transfer_worker)
+        return ("rollback_image" in src and "is_classic_ios(dev.model)" in src)
+
+    add("invalid package recovery", t_invalid_package_recovery)
+    add("xe previous release recorded", t_xe_rollback_record)
     add("failure diagnosis rules", t_diagnosis_rules)
     add("c1000 support", t_c1000_support)
     add("3650/3850 target 16.12.14", t_3650_3850_target)

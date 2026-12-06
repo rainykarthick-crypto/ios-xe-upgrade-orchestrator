@@ -19,6 +19,11 @@ created next to the executable on first run.
 - Stacked 2960X through `archive download-sw` over TFTP/FTP
 - State-driven install loop, no fixed sleeps; one command per poll
 - MD5 verification, post-reboot version check, config drift detection
+- An image the install CLI refuses ("not valid file") is cleared from the
+  install database and flash, fetched again once, then failed with a clear
+  message if the switch still rejects it
+- The release a switch was running before its upgrade is recorded for every
+  device, so the rollback report names the previous version
 - A switch already running the target is marked VERIFIED and skipped: no image
   transfer, no reload
 - The running config is written before `install add`, and an install that is
@@ -196,12 +201,12 @@ Allow the server ports inbound only from the switch management VLAN.
 
 `python smoke_test.py` drives the real server against simulated switches.
 
-- 32 functional checks: navigation, every API, TFTP/FTP downloads, SCP
+- 51 functional checks: navigation, every API, TFTP/FTP downloads, SCP
   receive, firmware upload, Excel import, manual agent counts, rollout plan,
   LLDP topology, topology map, access-before-core wave order, a run limited
   to the selected devices only, three full upgrade runs, backups by location
-  and IP, token enforcement, keep-alive
-- 52 orchestrator self-tests
+  and IP, site audit, diagnostics, token enforcement, keep-alive
+- 84 orchestrator self-tests
 - 11 security probes: traversal, upload, injection, auth, secrets, CSRF,
   headers
 
