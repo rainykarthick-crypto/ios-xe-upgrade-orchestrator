@@ -51,10 +51,22 @@ created next to the executable on first run.
 - Live run view: one card per selected switch with its phase, IP and elapsed
   time, plus a per-switch console. Every switch is listed as queued when the
   run starts, and switches with the same name are kept apart by IP
+- Speed probe: pushes 1 MB to each switch and shows MB/s plus the ETA for that
+  switch's own image
+- Excel workbook for the newest run: summary sheet plus one sheet per location
+- Site kit export: copies the exe, images and a location file to a site folder
+  with SHA-256 checksums
 
 **Change control**
 - Windows is kept awake for the whole run (`SetThreadExecutionState`), so a
   sleeping PC cannot freeze an SSH session mid-command
+- Optional approval password: a second person must type it before a run starts
+- Optional change window: the run stops itself at the configured time and the
+  remainder can be resumed the next window
+- Resume unfinished: one button restarts every device that is not DONE in the
+  newest report
+- Wave rollback: classic switches go back to the image recorded before their
+  upgrade; IOS-XE devices are reported for manual rollback
 - Rollout order: switches farthest from the core first (LLDP/CDP depth from
   the pre-scan), then distribution, core last
 - A wave transfers and hash-verifies every switch first, then installs in

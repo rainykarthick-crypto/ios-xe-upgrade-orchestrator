@@ -164,6 +164,7 @@ function loadRoute(page) {
   }
   if (page === "transfers") {
     loadAgents();
+    loadKitLocations();
     refreshTftp();
     refreshScp();
     refreshFtp();
@@ -522,8 +523,12 @@ async function refreshUpgrade() {
     const done = (d.rows || []).filter(r => r.phase === "DONE").length;
     const failed = (d.rows || []).filter(r => r.phase === "FAILED").length;
     $("#live-bar").style.width = total ? Math.round(((done + failed) / total) * 100) + "%" : "0%";
+    const stopText = run.stop_at
+      ? " · stops " + new Date(run.stop_at * 1000).toLocaleTimeString(
+          [], { hour: "2-digit", minute: "2-digit" })
+      : "";
     $("#run-note").textContent = run.active
-      ? "running " + (run.id || "") + (run.awake ? " · Windows sleep blocked" : "")
+      ? "running " + (run.id || "") + (run.awake ? " · Windows sleep blocked" : "") + stopText
       : (run.finished ? "last run " + (run.id || "") + " finished" : "");
     const target = await api("/api/health");
     $("#upgrade-target").textContent =
@@ -606,6 +611,12 @@ async function startRun() {
     toast("Upgrading the " + picked.length + " selected device(s); the ticked " +
           "location(s) are ignored", "warn");
   }
+  const approval = await askApproval();
+  if (approval === null) {
+    toast("Run cancelled: approval required", "warn");
+    return;
+  }
+
   const btn = $("#run-start");
   btn.disabled = true;
   try {
@@ -615,6 +626,7 @@ async function startRun() {
       dry_run: $("#opt-dry").checked,
       verify_hash: $("#opt-hash").checked,
       ticket: $("#run-ticket").value.trim(),
+      approval,
     }});
     toast("Run " + d.run_id + " started (" + d.devices + " devices)", "ok");
     state.consoleKey = null;
@@ -831,6 +843,13 @@ async function loadSettings() {
     $("#set-port").value = s.tftp_port || 69;
     $("#set-hash").checked = !!s.verify_hash;
 
+    $("#set-approval").checked = !!s.require_approval;
+    $("#set-approval-pass").value = "";
+    $("#set-approval-pass").placeholder = s.approval_password_set
+      ? "password is set - leave blank to keep" : "set once, held in memory";
+    $("#set-window").checked = !!s.window_enabled;
+    $("#set-window-stop").value = s.window_stop || "05:00";
+
     $("#cm-require").checked = !!s.require_ticket;
     $("#cm-ticket").value = s.change_ticket || "";
     $("#cm-webhook").value = s.webhook_url || "";
@@ -887,6 +906,140 @@ async function saveSettings() {
   } catch (err) {
     toast("Save failed: " + err.message, "bad");
   }
+}
+
+async function saveChangeControl() {
+  const body = {
+    require_approval: $("#set-approval").checked,
+    window_enabled: $("#set-window").checked,
+    window_stop: $("#set-window-stop").value.trim() || "05:00",
+  };
+  const approval = $("#set-approval-pass").value;
+  if (approval) body.approval_password = approval;
+  try {
+    await api("/api/settings", { body });
+    toast("Change control saved", "ok");
+    loadSettings();
+  } catch (err) {
+    toast("Save failed: " + err.message, "bad");
+  }
+}
+
+async function askApproval() {
+  try {
+    const settings = await api("/api/settings");
+    if (!settings.require_approval) return "";
+  } catch (err) {
+    return "";
+  }
+  const value = window.prompt("Approval password for this run:");
+  return value === null ? null : value;
+}
+
+async function resumeRun() {
+  const approval = await askApproval();
+  if (approval === null) { toast("Resume cancelled: approval required", "warn"); return; }
+  try {
+    const d = await api("/api/run/resume", { body: { approval } });
+    toast(`Resumed ${d.devices} device(s) from run ${d.resumed_run}`, "ok");
+    state.consoleKey = null;
+    refreshUpgrade();
+  } catch (err) { toast("Resume: " + err.message, "bad"); }
+}
+
+async function rollbackWave() {
+  if (!confirm("Roll every finished classic switch of the last run back to its " +
+               "previous image? IOS-XE switches are reported for manual rollback.")) return;
+  const btn = $("#run-rollback");
+  btn.disabled = true;
+  try {
+    const d = await api("/api/run/rollback", { body: {} });
+    const rows = (d.results || []).map(r =>
+      `<tr><td>${esc(r.hostname)}</td>` +
+      `<td>${r.ok ? '<span class="tag tag-ok">ok</span>'
+                 : (r.skipped ? '<span class="tag">manual</span>'
+                              : '<span class="tag tag-bad">failed</span>')}</td>` +
+      `<td class="mono">${esc(r.message)}</td></tr>`).join("");
+    openModal("Wave rollback",
+      `<div class="hint">Run ${esc(d.run_id || "")}</div>` +
+      `<div class="table-wrap"><table class="table"><thead><tr>` +
+      `<th>Host</th><th>Result</th><th>Detail</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+  } catch (err) { toast("Rollback: " + err.message, "bad"); }
+  finally { btn.disabled = false; }
+}
+
+async function excelReport() {
+  try {
+    const d = await api("/api/report/excel", { body: {} });
+    const a = document.createElement("a");
+    a.href = "/api/reports/file?name=" + encodeURIComponent(d.name);
+    a.download = d.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast(`Workbook: ${d.sheets} sheet(s), ${d.devices} device(s)`, "ok");
+  } catch (err) { toast("Excel: " + err.message, "bad"); }
+}
+
+async function speedProbe() {
+  const picked = pickedDevices();
+  const ticked = selectedLocations();
+  const body = picked.length ? { devices: picked } : { locations: ticked };
+  if (!picked.length && !ticked.length) {
+    toast("Pick a location or devices first", "warn");
+    return;
+  }
+  const btn = $("#preflight-probe");
+  btn.disabled = true;
+  btn.textContent = "Probing…";
+  try {
+    const d = await api("/api/preflight/probe", { body });
+    const rows = (d.devices || []).map(r =>
+      `<tr><td>${esc(r.hostname)}</td><td class="mono">${esc(r.ip)}</td>` +
+      `<td>${esc(r.model || "—")}</td>` +
+      `<td>${r.mbps != null ? r.mbps.toFixed(2) + " MB/s" : "—"}</td>` +
+      `<td>${r.eta_sec ? Math.ceil(r.eta_sec / 60) + " min" : "—"}</td>` +
+      `<td class="${r.error ? "warn-text" : "muted"}">${esc(r.error || "ok")}</td></tr>`).join("");
+    openModal("Speed probe — 1 MB per switch",
+      `<div class="hint">Measured by pushing 1 MB over SCP and deleting it. ` +
+      `ETA is that rate applied to the switch's own image size.</div>` +
+      `<div class="table-wrap"><table class="table"><thead><tr>` +
+      `<th>Host</th><th>IP</th><th>Model</th><th>Rate</th><th>ETA</th><th>Status</th>` +
+      `</tr></thead><tbody>${rows}</tbody></table></div>`);
+  } catch (err) { toast("Probe: " + err.message, "bad"); }
+  finally { btn.disabled = false; btn.textContent = "Speed probe"; }
+}
+
+async function loadKitLocations() {
+  try {
+    const d = await api("/api/locations");
+    const sel = $("#kit-location");
+    const current = sel.value;
+    sel.innerHTML = (d.locations || []).map(item =>
+      `<option value="${esc(item.name)}">${esc(item.name)}</option>`).join("")
+      || '<option value="">no locations</option>';
+    if (current) sel.value = current;
+  } catch (err) { /* ignore */ }
+}
+
+async function exportKit() {
+  const folder = $("#kit-folder").value.trim();
+  if (!folder) { toast("Enter a destination folder", "warn"); return; }
+  const btn = $("#kit-export");
+  btn.disabled = true;
+  try {
+    const d = await api("/api/kit/export", {
+      body: { folder, location: $("#kit-location").value },
+    });
+    $("#kit-body").innerHTML = (d.files || []).map(f =>
+      `<tr><td class="mono">${esc(f.name)}</td>` +
+      `<td>${f.size ? mb(f.size) : "—"}</td>` +
+      `<td>${f.skipped ? "already there" : "copied"}</td></tr>`).join("")
+      || '<tr class="empty"><td colspan="3">Nothing to copy.</td></tr>';
+    $("#kit-status").textContent = `exported to ${d.folder}`;
+    toast(`Site kit: ${d.files.length} file(s)`, "ok");
+  } catch (err) { toast("Export: " + err.message, "bad"); }
+  finally { btn.disabled = false; }
 }
 
 async function saveCredentials() {
@@ -2117,6 +2270,12 @@ function wire() {
   $("#ag-save").addEventListener("click", saveAgents);
 
   $("#preflight-run").addEventListener("click", runPreflight);
+  $("#preflight-probe").addEventListener("click", speedProbe);
+  $("#run-resume").addEventListener("click", resumeRun);
+  $("#run-rollback").addEventListener("click", rollbackWave);
+  $("#run-excel").addEventListener("click", excelReport);
+  $("#kit-export").addEventListener("click", exportKit);
+  $("#set-control-save").addEventListener("click", saveChangeControl);
 
   $("#rollout-load").addEventListener("click", loadRolloutPlan);
   $("#rollout-save").addEventListener("click", saveRolloutPlan);

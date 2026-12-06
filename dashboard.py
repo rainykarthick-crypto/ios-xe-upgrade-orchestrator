@@ -24,6 +24,7 @@ import os
 import socket
 import re
 import secrets
+import shutil
 import ssl
 import sys
 import threading
@@ -94,6 +95,7 @@ RUN = {
     "phase": "idle",
     "ticket": "",
     "awake": False,
+    "stop_at": 0.0,
 }
 SETTINGS = {
     "base": str(_default_base()),
@@ -113,10 +115,13 @@ SETTINGS = {
     "large_slots": 3,
     "reboot_slots": 0,
     "staged_rollout": True,
+    "require_approval": False,
+    "window_enabled": False,
+    "window_stop": "05:00",
     "auth_token": "",
 }
 CREDS = {"user": "", "password": "", "enable": "",
-         "scp_password": "", "ftp_password": ""}
+         "scp_password": "", "ftp_password": "", "approval_password": ""}
 
 SCP: Dict[str, Any] = {"instance": None}
 FTP: Dict[str, Any] = {"instance": None}
@@ -456,6 +461,13 @@ def start_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         raise ApiError(400, "a change ticket is required before starting a run")
     orch.RUN_TICKET = ticket
 
+    if SETTINGS.get("require_approval"):
+        approver = str(CREDS.get("approval_password") or "")
+        if not approver:
+            raise ApiError(400, "approval is switched on but no approval password is set")
+        if not hmac.compare_digest(str(payload.get("approval") or ""), approver):
+            raise ApiError(403, "approval password required to start this run")
+
     method = str(payload.get("method") or SETTINGS["method"] or "scp").lower()
     if method not in ("scp", "tftp", "ftp", "auto"):
         raise ApiError(400, "method must be scp, tftp, ftp or auto")
@@ -491,16 +503,23 @@ def start_run(payload: Dict[str, Any]) -> Dict[str, Any]:
             add_event("WARN", "auto mode: FTP unavailable (%s); classic switches "
                               "will use SCP" % error)
 
+    stop_at = 0.0
+    if SETTINGS.get("window_enabled"):
+        stop_at = orch.window_deadline(
+            time.time(), str(SETTINGS.get("window_stop") or "")) or 0.0
     with STATE_LOCK:
         RUN.update({"id": orch.RUN_ID, "active": True, "started": time.time(),
                     "finished": 0.0, "locations": run_locations,
                     "mode": ("dry-run " if orch.DRY_RUN else "") + method.upper(),
                     "error": "", "phase": "starting", "ticket": ticket,
-                    "awake": os.name == "nt"})
+                    "awake": os.name == "nt", "stop_at": stop_at})
     add_event("INFO", "run %s started: %d device(s), %s%s"
               % (orch.RUN_ID, len(devices),
                  "dry-run" if orch.DRY_RUN else method.upper(),
                  (" ticket " + ticket) if ticket else ""))
+    if stop_at:
+        add_event("INFO", "change window: the run stops at %s"
+                  % time.strftime("%H:%M", time.localtime(stop_at)))
     notify("run_started", {"status": "started", "devices": len(devices),
                            "method": method, "dry_run": orch.DRY_RUN,
                            "ticket": ticket, "locations": run_locations})
@@ -515,8 +534,22 @@ def start_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {"started": True, "run_id": orch.RUN_ID, "devices": len(devices)}
 
 
+def _window_watchdog(stop_at: float) -> None:
+    while not orch.SHUTDOWN_REQ.is_set():
+        if time.time() >= stop_at:
+            orch.SHUTDOWN_REQ.set()
+            add_event("WARN", "change window closed — stopping the run")
+            return
+        time.sleep(5)
+
+
 def _run_thread(devices: List[Any], ctx: Any) -> None:
     orch.set_system_awake(True)
+    with STATE_LOCK:
+        stop_at = float(RUN.get("stop_at") or 0)
+    if stop_at:
+        threading.Thread(target=_window_watchdog, args=(stop_at,),
+                         name="window-watchdog", daemon=True).start()
     try:
         orch.prescan_models(devices, ctx)
         by_location: Dict[str, List[Any]] = {}
@@ -1908,6 +1941,282 @@ def delete_model(prefix: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+#  Run helpers: last report, resume, rollback, probe, site kit, Excel
+# ---------------------------------------------------------------------------
+def last_run_records() -> Tuple[str, List[Dict[str, Any]]]:
+    """Every device record of the newest run found in reports/."""
+    root = base_path() / "reports"
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    if root.exists():
+        for path in root.glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            run_id = str(data.get("run_id") or "")
+            if not run_id:
+                continue
+            grouped.setdefault(run_id, []).extend(data.get("devices") or [])
+    if not grouped:
+        return ("", [])
+    newest = sorted(grouped)[-1]
+    return (newest, grouped[newest])
+
+
+def _record_device(record: Dict[str, Any]) -> Dict[str, str]:
+    """Turn a report record back into a device the runner accepts."""
+    ip = str(record.get("ip") or "")
+    host = str(record.get("hostname") or "")
+    if ip and host.endswith("_" + ip):
+        host = host[: -(len(ip) + 1)]
+    return {"hostname": host or ip or "unknown", "ip": ip,
+            "location": str(record.get("location") or "adhoc")}
+
+
+def resume_run(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Start a run for every device that is not DONE in the newest report."""
+    run_id, records = last_run_records()
+    pending = [rec for rec in records
+               if str(rec.get("status")) != "DONE" and rec.get("ip")]
+    if not pending:
+        raise ApiError(400, "nothing to resume: run %s has no unfinished devices"
+                       % (run_id or "?"))
+    body = dict(payload)
+    body["devices"] = [_record_device(rec) for rec in pending]
+    add_event("INFO", "resuming run %s with %d unfinished device(s)"
+              % (run_id, len(body["devices"])))
+    started = start_run(body)
+    started["resumed_run"] = run_id
+    started["devices"] = len(body["devices"])
+    return started
+
+
+def rollback_wave(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Roll classic switches back to the image recorded before the upgrade.
+
+    IOS-XE rollback is deliberately not automated: an install-mode change is
+    committed, so returning needs the previous package re-added and activated
+    by hand.  Those devices are reported with the exact command instead.
+    """
+    run_id, records = last_run_records()
+    done = [rec for rec in records if str(rec.get("status")) == "DONE"]
+    if not done:
+        raise ApiError(400, "no finished device to roll back in run %s" % (run_id or "?"))
+    user, pw, enable = credentials_from(payload)
+    if not user or not pw:
+        raise ApiError(400, "SSH username and password are required")
+    results = []
+    for rec in done:
+        device = _record_device(rec)
+        host = device["hostname"]
+        model = str(rec.get("model") or "")
+        image = str(rec.get("rollback_image") or "")
+        if not orch.is_classic_ios(model):
+            results.append({"hostname": host, "ok": False, "skipped": True,
+                            "message": "IOS-XE rollback is manual: install add file "
+                                       "flash:<previous>.bin activate commit"})
+            continue
+        if not image:
+            results.append({"hostname": host, "ok": False, "skipped": True,
+                            "message": "no previous image was recorded"})
+            continue
+        conn = None
+        try:
+            conn = orch.do_connect(device["ip"], host, user, pw, enable)
+            ok = orch.classic_rollback(conn, orch.Device(hostname=host, ip=device["ip"]),
+                                       host, user, pw, enable, image)
+            results.append({"hostname": host, "ok": ok, "skipped": False,
+                            "message": ("booted %s" % image) if ok
+                            else "rollback did not complete"})
+        except Exception as exc:
+            results.append({"hostname": host, "ok": False, "skipped": False,
+                            "message": "%s: %s" % (type(exc).__name__, exc)})
+            orch._disconnect(conn)
+    add_event("WARN", "wave rollback: %d ok / %d not"
+              % (sum(1 for r in results if r["ok"]), len(results)))
+    return {"run_id": run_id, "results": results}
+
+
+def speed_probe(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Push a 1 MB file to every device and report the real transfer rate."""
+    devices = devices_from_payload(payload)
+    if not devices:
+        raise ApiError(400, "no devices selected")
+    user, pw, enable = credentials_from(payload)
+    if not user or not pw:
+        raise ApiError(400, "SSH username and password are required")
+    apply_base()
+    probe_dir = base_path() / "state"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    rows: List[Dict[str, Any]] = []
+
+    def one(dev: Any) -> Dict[str, Any]:
+        row = {"hostname": dev.hostname, "ip": dev.ip, "model": "",
+               "mbps": None, "eta_sec": None, "error": ""}
+        local = probe_dir / ("probe_%s.bin" % secrets.token_hex(6))
+        remote = local.name
+        conn = None
+        try:
+            local.write_bytes(os.urandom(1024 * 1024))
+            conn = orch.do_connect(dev.ip, dev.hostname, user, pw, enable)
+            version = orch._sh(conn, "show version", 60, dev.hostname)
+            model = orch.parse_model(version) or ""
+            row["model"] = model
+            result = orch._scp_push(dev.ip, user, pw, str(local), remote,
+                                    dev.hostname)
+            if not result.get("ok"):
+                row["error"] = result.get("error") or "scp failed"
+                return row
+            seconds = max(float(result.get("seconds") or 0), 0.1)
+            mbps = 1.0 / seconds
+            row["mbps"] = round(mbps, 2)
+            fw, _target = orch.pick_firmware(model)
+            size = os.path.getsize(str(base_path() / "firmware" / fw)) \
+                if fw and (base_path() / "firmware" / fw).exists() else 0
+            if size and mbps > 0:
+                row["eta_sec"] = int(size / (mbps * 1048576))
+            try:
+                orch._sh(conn, "delete /force flash:%s" % remote, 60, dev.hostname)
+            except Exception:
+                pass
+        except Exception as exc:
+            row["error"] = "%s: %s" % (type(exc).__name__, exc)
+        finally:
+            try:
+                local.unlink()
+            except OSError:
+                pass
+            orch._disconnect(conn)
+        return row
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        rows = list(pool.map(one, devices))
+    rows.sort(key=lambda item: item["hostname"])
+    add_event("INFO", "speed probe finished for %d device(s)" % len(rows))
+    return {"probe_bytes": 1024 * 1024, "devices": rows}
+
+
+def export_site_kit(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy the exe, images and one location file to a site folder."""
+    folder = Path(str(payload.get("folder") or "")).expanduser()
+    if not str(payload.get("folder") or "").strip() or not folder.is_dir():
+        raise ApiError(400, "choose an existing folder")
+    apply_base()
+    copied: List[Dict[str, Any]] = []
+
+    def _copy(src: Path, name: str = "") -> None:
+        target = folder / (name or src.name)
+        if target.exists() and target.stat().st_size == src.stat().st_size:
+            copied.append({"name": target.name, "skipped": True})
+            return
+        shutil.copy2(str(src), str(target))
+        copied.append({"name": target.name, "skipped": False,
+                       "size": target.stat().st_size})
+
+    if getattr(sys, "frozen", False):
+        _copy(Path(sys.executable))
+    for image in sorted((base_path() / "firmware").glob("*.bin")):
+        _copy(image)
+    location = str(payload.get("location") or "").strip()
+    if location:
+        name = safe_location_name(location)
+        src = base_path() / "locations" / (name + ".txt")
+        if src.is_file():
+            _copy(src)
+    digest_lines = []
+    for item in copied:
+        if item.get("skipped"):
+            continue
+        path = folder / item["name"]
+        digest_lines.append("%s  %s" % (file_sha256(path), item["name"]))
+    if digest_lines:
+        (folder / "SHA256SUMS.txt").write_text("\n".join(digest_lines) + "\n",
+                                               encoding="ascii")
+        copied.append({"name": "SHA256SUMS.txt", "skipped": False})
+    add_event("INFO", "site kit exported to %s (%d file(s))" % (folder, len(copied)))
+    return {"folder": str(folder), "files": copied}
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def build_excel_report(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """One workbook for the newest run: summary plus a sheet per location."""
+    run_id, records = last_run_records()
+    if not records:
+        raise ApiError(400, "no run report to export yet")
+    try:
+        import openpyxl
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+    except Exception:
+        raise ApiError(400, "openpyxl is required to write .xlsx files")
+    apply_base()
+    wb = openpyxl.Workbook()
+    summary = wb.active
+    summary.title = "Summary"
+    head_font = Font(name="Roboto", size=10, bold=True, color="FFFFFF")
+    body_font = Font(name="Roboto", size=10)
+    head_fill = PatternFill("solid", fgColor="1F3864")
+    columns = ["Host", "IP", "Model", "From", "To", "Status", "Seconds",
+               "Rollback image", "Error"]
+
+    def _sheet(ws: Any, title: str, rows: List[Dict[str, Any]]) -> None:
+        ws.title = title[:31]
+        ws.append(columns)
+        for cell in ws[1]:
+            cell.font = head_font
+            cell.fill = head_fill
+            cell.alignment = Alignment(horizontal="left")
+        for rec in rows:
+            ws.append([rec.get("hostname", ""), rec.get("ip", ""),
+                       rec.get("model", ""), rec.get("start_version", ""),
+                       rec.get("post_version", "") or rec.get("target_version", ""),
+                       rec.get("status", ""), rec.get("duration_sec", ""),
+                       rec.get("rollback_image", ""), rec.get("error", "")])
+            for cell in ws[ws.max_row]:
+                cell.font = body_font
+        widths = [26, 15, 22, 14, 14, 10, 10, 38, 60]
+        for index, width in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(index)].width = width
+        ws.freeze_panes = "A2"
+        ws.oddFooter.left.text = "IOS-XE Upgrade Orchestrator %s" % orch.VERSION
+        ws.oddFooter.center.text = "run %s" % (run_id or "?")
+        ws.oddFooter.right.text = "Page &P of &N"
+
+    by_location: Dict[str, List[Dict[str, Any]]] = {}
+    for rec in records:
+        by_location.setdefault(str(rec.get("location") or "adhoc"), []).append(rec)
+    _sheet(summary, "Summary", sorted(records, key=lambda r: str(r.get("hostname"))))
+    for location, rows in sorted(by_location.items()):
+        _sheet(wb.create_sheet(), location, rows)
+    path = base_path() / "reports" / ("details_%s.xlsx" % (run_id or "run"))
+    wb.save(str(path))
+    add_event("INFO", "excel report written: %s" % path.name)
+    return {"name": path.name, "path": str(path),
+            "devices": len(records), "sheets": 1 + len(by_location)}
+
+
+def report_file(name: str) -> Path:
+    root = (base_path() / "reports").resolve()
+    rel = os.path.basename(str(name or "").replace("\\", "/"))
+    target = (root / rel).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        raise ApiError(404, "report not found")
+    if not target.is_file():
+        raise ApiError(404, "report not found")
+    return target
+
+
+# ---------------------------------------------------------------------------
 #  HTTP handler
 # ---------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
@@ -2137,6 +2446,21 @@ class Handler(BaseHTTPRequestHandler):
             name = (parse_qs(parsed.query).get("name") or [""])[0]
             self._send_json(200, {"name": name, "text": backup_text(name)})
             return
+        if path == "/api/reports/file":
+            name = (parse_qs(parsed.query).get("name") or [""])[0]
+            target = report_file(name)
+            data = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mimetypes.guess_type(str(target))[0]
+                             or "application/octet-stream")
+            self.send_header("Content-Disposition",
+                             'attachment; filename="%s"' % target.name)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self._harden()
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path == "/api/compliance":
             self._send_json(200, compliance_rows())
             return
@@ -2184,6 +2508,7 @@ class Handler(BaseHTTPRequestHandler):
                 snapshot["auth_token_set"] = bool(SETTINGS.get("auth_token"))
                 snapshot["scp_password_set"] = bool(CREDS.get("scp_password"))
                 snapshot["ftp_password_set"] = bool(CREDS.get("ftp_password"))
+                snapshot["approval_password_set"] = bool(CREDS.get("approval_password"))
             self._send_json(200, snapshot)
             return
         self._send_json(404, {"error": "unknown endpoint"})
@@ -2268,6 +2593,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/run":
             self._send_json(200, start_run(self._body()))
             return
+        if path == "/api/run/resume":
+            self._send_json(200, resume_run(self._body()))
+            return
+        if path == "/api/run/rollback":
+            self._send_json(200, rollback_wave(self._body()))
+            return
+        if path == "/api/preflight/probe":
+            self._send_json(200, speed_probe(self._body()))
+            return
+        if path == "/api/kit/export":
+            self._send_json(200, export_site_kit(self._body()))
+            return
+        if path == "/api/report/excel":
+            self._send_json(200, build_excel_report(self._body()))
+            return
         if path == "/api/stop":
             self._send_json(200, stop_run())
             return
@@ -2316,6 +2656,14 @@ class Handler(BaseHTTPRequestHandler):
                     SETTINGS["webhook_url"] = str(body.get("webhook_url") or "")
                 if "webhook_redact" in body:
                     SETTINGS["webhook_redact"] = bool(body["webhook_redact"])
+                if "require_approval" in body:
+                    SETTINGS["require_approval"] = bool(body["require_approval"])
+                if body.get("approval_password"):
+                    CREDS["approval_password"] = str(body["approval_password"])
+                if "window_enabled" in body:
+                    SETTINGS["window_enabled"] = bool(body["window_enabled"])
+                if body.get("window_stop"):
+                    SETTINGS["window_stop"] = str(body["window_stop"])[:5]
                 if body.get("scp_port"):
                     SETTINGS["scp_port"] = int(body["scp_port"])
                 if body.get("scp_user"):
@@ -2351,6 +2699,7 @@ class Handler(BaseHTTPRequestHandler):
                 snapshot["auth_token_set"] = bool(SETTINGS.get("auth_token"))
                 snapshot["scp_password_set"] = bool(CREDS.get("scp_password"))
                 snapshot["ftp_password_set"] = bool(CREDS.get("ftp_password"))
+                snapshot["approval_password_set"] = bool(CREDS.get("approval_password"))
             apply_base()
             self._send_json(200, {"saved": True, "settings": snapshot,
                                   "base_exists": base_path().exists()})

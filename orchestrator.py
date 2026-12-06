@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.8.5"
+VERSION = "1.9.0"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -1102,6 +1102,30 @@ def do_connect(ip: str, host: str, user: str, pw: str, enable_pw: str = "",
         pass
     dev_log(host, "INFO", "ssh session established to %s" % ip)
     return client
+
+
+def window_deadline(now_epoch: float, stop_text: str) -> Optional[float]:
+    """Epoch of the next ``HH:MM`` stop time, or None when it is too far away.
+
+    A stop time already behind us means the small hours of tomorrow, which is
+    the normal night-change case (start 22:00, stop 05:00).  More than twelve
+    hours ahead means the operator set a time that does not belong to this
+    run, so no deadline is returned.
+    """
+    try:
+        hh, mm = [int(part) for part in str(stop_text or "").split(":", 1)]
+    except Exception:
+        return None
+    if not (0 <= hh < 24 and 0 <= mm < 60):
+        return None
+    local = time.localtime(now_epoch)
+    stop = time.mktime((local.tm_year, local.tm_mon, local.tm_mday,
+                        hh, mm, 0, 0, 0, -1))
+    if stop <= now_epoch:
+        stop += 86400
+    if stop - now_epoch > 12 * 3600:
+        return None
+    return stop
 
 
 def set_system_awake(awake: bool) -> None:
@@ -2884,6 +2908,7 @@ def run_classic_upgrade(conn: Any, dev: Any, host: str, user: str, pw: str,
         old_image = ""
     if old_image:
         dev_log(host, "INFO", "rollback image available: %s" % old_image)
+        update_record(host, rollback_image=old_image)
     else:
         dev_log(host, "WARN", "BOOT path-list is empty; automatic rollback is unavailable")
 
@@ -4361,10 +4386,11 @@ RUN_RECORDS_LOCK = threading.RLock()
 _CKPT_LOCK = threading.RLock()
 _CKPT_SEEN: Dict[str, str] = {}
 
-RECORD_FIELDS = ["hostname", "ip", "status", "stage", "start_version", "target_version",
-                 "post_version", "fw_file", "md5_ok", "install_started", "reboot_detected",
-                 "verify_pending", "clock_corrected", "config_diff_lines", "duration_sec",
-                 "attempts", "error"]
+RECORD_FIELDS = ["hostname", "ip", "location", "model", "status", "stage",
+                 "start_version", "target_version", "post_version", "fw_file",
+                 "rollback_image", "md5_ok", "install_started",
+                 "reboot_detected", "verify_pending", "clock_corrected",
+                 "config_diff_lines", "duration_sec", "attempts", "error"]
 
 
 def dev_key(dev: Any) -> str:
@@ -6585,6 +6611,15 @@ def run_validation(verbose: bool = True) -> int:
                 and _csv_safe("SW1") == "SW1"
                 and _csv_safe(17) == "17")
 
+    def t_window_deadline() -> bool:
+        night = time.mktime((2026, 1, 1, 23, 0, 0, 0, 0, -1))
+        deadline = window_deadline(night, "05:00")
+        if deadline is None or abs((deadline - night) - 6 * 3600) > 60:
+            return False
+        noon = time.mktime((2026, 1, 1, 12, 0, 0, 0, 0, -1))
+        return window_deadline(noon, "05:00") is None
+
+    add("change window deadline", t_window_deadline)
     add("csv formula guard", t_csv_injection_guard)
     add("keeps the system awake", t_keep_awake)
     add("wave barrier before reload", t_wave_barrier)

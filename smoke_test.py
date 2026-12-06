@@ -781,6 +781,96 @@ def check_skip_on_target() -> str:
     return True
 
 
+def check_approval_and_window() -> str:
+    stop = time.strftime("%H:%M", time.localtime(time.time() + 120))
+    jpost("/api/settings", {"require_approval": True,
+                            "approval_password": "approve-me",
+                            "window_enabled": True, "window_stop": stop})
+    try:
+        code, d = jpost("/api/run", {"locations": ["Smoke2"], "method": "scp",
+                                     "dry_run": True, "verify_hash": False})
+        if code != 403:
+            return "run without approval -> HTTP %s (expected 403)" % code
+        code, d = jpost("/api/run", {"locations": ["Smoke2"], "method": "scp",
+                                     "dry_run": True, "approval": "wrong"})
+        if code != 403:
+            return "wrong approval -> HTTP %s (expected 403)" % code
+        code, d = jpost("/api/run", {"locations": ["Smoke2"], "method": "scp",
+                                     "dry_run": True, "approval": "approve-me"})
+        if code != 200:
+            return d.get("error", "approved run failed to start")
+        if not wait_run():
+            return "approved run did not finish"
+        summary = jget("/api/summary")
+        if not (summary.get("run") or {}).get("stop_at"):
+            return "change window deadline not set"
+    finally:
+        jpost("/api/settings", {"require_approval": False, "window_enabled": False})
+    return True
+
+
+def check_resume() -> str:
+    reports = TMP / "reports"
+    reports.mkdir(exist_ok=True)
+    fake = reports / "Resume_20990101_000000.json"
+    fake.write_text(json.dumps({"run_id": "20990101_000000", "devices": [
+        {"hostname": "SMOKE-SW1", "ip": "192.0.2.31", "location": "Smoke",
+         "status": "FAILED", "model": "WS-C2960X-24TS-L"}]}), encoding="utf-8")
+    try:
+        code, d = jpost("/api/run/resume", {"method": "scp", "dry_run": True})
+        if code != 200:
+            return d.get("error", "resume failed to start")
+        if d.get("resumed_run") != "20990101_000000":
+            return "resumed run %s" % d.get("resumed_run")
+        if d.get("devices") != 1:
+            return "resumed %s device(s)" % d.get("devices")
+        if not wait_run():
+            return "resume run did not finish"
+    finally:
+        try:
+            fake.unlink()
+        except OSError:
+            pass
+    return True
+
+
+def check_excel_report() -> str:
+    code, d = jpost("/api/report/excel", {})
+    if code != 200:
+        return d.get("error", "excel export failed")
+    path = Path(str(d.get("path") or ""))
+    if not path.is_file():
+        return "workbook not written"
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(str(path), read_only=True)
+        if not wb.sheetnames:
+            return "workbook has no sheets"
+        wb.close()
+    except Exception as exc:
+        return "workbook unreadable: %s" % exc
+    if not d.get("name"):
+        return "no download name returned"
+    return True
+
+
+def check_kit_export() -> str:
+    kit = TMP / "sitekit"
+    kit.mkdir(exist_ok=True)
+    code, d = jpost("/api/kit/export", {"folder": str(kit), "location": "Smoke"})
+    if code != 200:
+        return d.get("error", "kit export failed")
+    names = {item.get("name") for item in d.get("files") or []}
+    if "Smoke.txt" not in names:
+        return "location file not copied"
+    local_images = list((TMP / "firmware").glob("*.bin"))
+    if local_images and not any(str(n).lower().endswith(".bin") for n in names):
+        return "no image copied"
+    if not (kit / "SHA256SUMS.txt").is_file():
+        return "checksums missing"
+    return True
+
+
 def check_logs() -> str:
     d = jget("/api/logs?since=0")
     if not d.get("events"):
@@ -1568,6 +1658,10 @@ check("scp push client delivers a file", check_scp_push_client)
 check("duplicate hostnames stay separate", check_duplicate_hostnames)
 check("summary and live device state", check_summary)
 check("on-target switch is skipped", check_skip_on_target)
+check("approval gate and change window", check_approval_and_window)
+check("resume unfinished devices", check_resume)
+check("excel report workbook", check_excel_report)
+check("site kit export", check_kit_export)
 check("config backup diff and restore", check_config_tools)
 check("activity log stream", check_logs)
 check("API token enforcement", check_auth_token)

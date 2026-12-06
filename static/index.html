@@ -246,6 +246,7 @@
             <span>Pre-flight</span>
             <div class="btn-row" style="margin-top:0">
               <button class="btn btn-ghost" id="preflight-run">Check images</button>
+              <button class="btn btn-ghost" id="preflight-probe">Speed probe</button>
               <span class="hint">Image / platform match, image on disk, scan state.</span>
             </div>
           </div>
@@ -284,6 +285,11 @@
         <div class="card-head">
           <h2>Live progress</h2>
           <span class="muted" id="live-count">0 device(s)</span>
+          <div class="btn-row" style="margin-left:auto">
+            <button class="btn btn-ghost btn-xs" id="run-resume">Resume unfinished</button>
+            <button class="btn btn-ghost btn-xs" id="run-rollback">Rollback wave</button>
+            <button class="btn btn-ghost btn-xs" id="run-excel">Excel report</button>
+          </div>
         </div>
         <div class="progress"><div class="progress-fill" id="live-bar" style="width:0%"></div></div>
         <div class="device-grid" id="device-grid">
@@ -410,6 +416,26 @@ verify /md5 flash:&lt;image&gt;</pre>
             <thead><tr><th>File</th><th>Client</th><th>Progress</th><th>State</th></tr></thead>
             <tbody id="tftp-active">
               <tr class="empty"><td colspan="4">No transfer in progress.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Site kit</h2>
+          <span class="muted" id="kit-status">copy the exe, images and a location file to a site folder</span>
+        </div>
+        <div class="form-row">
+          <label class="field"><span>Destination folder</span><input id="kit-folder" placeholder="D:\SiteKit or \\server\share"></label>
+          <label class="field"><span>Location file</span><select id="kit-location"></select></label>
+          <button class="btn btn-primary" id="kit-export">Export site kit</button>
+        </div>
+        <div class="table-wrap" style="margin-top:12px">
+          <table class="table">
+            <thead><tr><th>File</th><th>Size</th><th>Copied</th></tr></thead>
+            <tbody id="kit-body">
+              <tr class="empty"><td colspan="3">Nothing exported yet.</td></tr>
             </tbody>
           </table>
         </div>
@@ -630,9 +656,10 @@ verify /md5 flash:&lt;image&gt;</pre>
           <div class="run-line"><span class="muted">Locations</span><span id="set-loc" class="mono">—</span></div>
           <label class="field"><span>Default transfer method</span>
             <select id="set-method">
+              <option value="auto">Auto (FTP pull, SCP fallback)</option>
               <option value="scp">SCP push</option>
-              <option value="tftp">TFTP pull</option>
               <option value="ftp">FTP pull</option>
+              <option value="tftp">TFTP pull</option>
             </select>
           </label>
           <label class="field"><span>Default TFTP port</span><input id="set-port" type="number" value="69"></label>
@@ -649,6 +676,16 @@ verify /md5 flash:&lt;image&gt;</pre>
           <label class="check"><input type="checkbox" id="set-staged" checked> Staged rollout: access → distribution → core</label>
           <label class="check"><input type="checkbox" id="set-hash" checked> Verify image MD5 by default</label>
           <div class="btn-row"><button class="btn btn-primary" id="set-save">Save settings</button></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Approval and change window</h2></div>
+          <label class="check"><input type="checkbox" id="set-approval"> Require an approval password to start a run</label>
+          <label class="field"><span>Approval password</span><input id="set-approval-pass" type="password" autocomplete="new-password" placeholder="set once, held in memory"></label>
+          <label class="check"><input type="checkbox" id="set-window"> Stop the run at a change-window time</label>
+          <label class="field"><span>Window stop (HH:MM)</span><input id="set-window-stop" value="05:00"></label>
+          <p class="hint">Unfinished switches stay pending; use Resume on the Upgrade page next window.</p>
+          <div class="btn-row"><button class="btn btn-primary" id="set-control-save">Save change control</button></div>
         </div>
 
         <div class="card">
