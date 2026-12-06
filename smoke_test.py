@@ -713,6 +713,8 @@ def check_summary() -> str:
         return "summary run did not finish"
     d = jget("/api/summary")
     s = jget("/api/state")
+    if "agents" not in s or "transfer_slots" not in (s.get("agents") or {}):
+        return "state did not report agent counts"
     rows = {r["key"]: r for r in s["rows"]}
     for host in ("SMOKE-SW1", "SMOKE-SW2"):
         row = rows.get(host)

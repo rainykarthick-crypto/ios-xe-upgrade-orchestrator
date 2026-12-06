@@ -460,6 +460,9 @@ def site_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
     user, pw, enable = credentials_from(payload)
     if not user or not pw:
         raise ApiError(400, "SSH username and password are required")
+    with STATE_LOCK:
+        if RUN.get("active"):
+            raise ApiError(409, "a run is in progress; run the audit after it finishes")
     apply_base()
     saved_purge = orch.AUTO_PURGE_STALE
     orch.AUTO_PURGE_STALE = False          # an audit must not purge anything
@@ -531,7 +534,7 @@ def audit_excel() -> Dict[str, Any]:
         cell.alignment = Alignment(horizontal="left")
     for row in data["rows"]:
         diag = row.get("diagnosis") or {}
-        ws.append([
+        ws.append([_xlsx_safe(value) for value in [
             row["hostname"], row["ip"], row["location"], row["model"],
             row["version"], row["target"],
             "" if row["on_target"] is None else ("yes" if row["on_target"] else "no"),
@@ -541,7 +544,7 @@ def audit_excel() -> Dict[str, Any]:
             "" if row["space_ok"] is None else ("ok" if row["space_ok"] else "low"),
             row["duplicate"], row["error"] or "ready",
             diag.get("cause", ""), diag.get("action", ""),
-        ])
+        ]])
         for cell in ws[ws.max_row]:
             cell.font = body_font
     widths = [26, 15, 14, 22, 14, 12, 9, 12, 10, 11, 8, 10, 40, 30, 60]
@@ -611,7 +614,7 @@ def state_rows() -> List[Dict[str, Any]]:
             "diagnosis": orch.diagnose_error(rec.get("error", "")),
             "pct": st.get("pct"),
             "elapsed": int(now - st.get("start", now)),
-            "log": list(st.get("log") or [])[-60:],
+            "log": list(st.get("log") or [])[-20:],
         })
     rows.sort(key=lambda r: r["label"])
     return rows
@@ -1284,12 +1287,16 @@ def agent_counts() -> Dict[str, Any]:
     """How many transfer agents exist and how many are busy right now."""
     active = sum(1 for state in orch.DEV_STATE.values()
                  if state.get("phase") == "TRANSFER")
+    install_phases = ("MD5", "INSTALL", "REBOOT", "VERIFY")
+    active_installs = sum(1 for state in orch.DEV_STATE.values()
+                          if state.get("phase") in install_phases)
     return {
         "transfer_slots": int(SETTINGS.get("transfer_slots", orch.TRANSFER_SLOTS)),
         "install_workers": int(SETTINGS.get("install_workers", orch.INSTALL_WORKERS)),
         "large_slots": int(SETTINGS.get("large_slots", orch.LARGE_MODEL_PARALLEL)),
         "reboot_slots": int(SETTINGS.get("reboot_slots", 0)),
         "active_transfers": active,
+        "active_installs": active_installs,
         "tftp_active": len(orch.tftp_server_status().get("active") or []),
         "ftp_active": len(orch.ftp_server_status().get("active") or []),
         "scp_active": len(scp_status().get("active") or []),
@@ -2329,6 +2336,13 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _xlsx_safe(value: Any) -> Any:
+    """Keep device text that starts with = + - @ from becoming a formula."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
 def build_excel_report(payload: Dict[str, Any]) -> Dict[str, Any]:
     """One workbook for the newest run: summary plus a sheet per location."""
     run_id, records = last_run_records()
@@ -2358,11 +2372,12 @@ def build_excel_report(payload: Dict[str, Any]) -> Dict[str, Any]:
             cell.fill = head_fill
             cell.alignment = Alignment(horizontal="left")
         for rec in rows:
-            ws.append([rec.get("hostname", ""), rec.get("ip", ""),
-                       rec.get("model", ""), rec.get("start_version", ""),
-                       rec.get("post_version", "") or rec.get("target_version", ""),
-                       rec.get("status", ""), rec.get("duration_sec", ""),
-                       rec.get("rollback_image", ""), rec.get("error", "")])
+            ws.append([_xlsx_safe(value) for value in [
+                rec.get("hostname", ""), rec.get("ip", ""),
+                rec.get("model", ""), rec.get("start_version", ""),
+                rec.get("post_version", "") or rec.get("target_version", ""),
+                rec.get("status", ""), rec.get("duration_sec", ""),
+                rec.get("rollback_image", ""), rec.get("error", "")]])
             for cell in ws[ws.max_row]:
                 cell.font = body_font
         widths = [26, 15, 22, 14, 14, 10, 10, 38, 60]
@@ -2610,8 +2625,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {**run_summary(), "tftp": orch.tftp_server_status()})
             return
         if path == "/api/state":
+            summary = run_summary()
             self._send_json(200, {"rows": state_rows(), "records": record_rows(),
-                                  "run": run_summary()["run"]})
+                                  "run": summary["run"],
+                                  "agents": summary.get("agents", {})})
             return
         if path == "/api/models":
             self._send_json(200, {"models": merged_models(),

@@ -31,6 +31,8 @@ const state = {
   liveRows: [],          // last /api/state rows, for re-render on pick
   pickedDevices: new Map(),  // key -> {hostname, ip, location}; survives re-render
   fleetTimer: null,
+  liveSig: "",
+  diagSig: "",
 };
 
 function devKey(host, ip) { return String(host) + "|" + String(ip); }
@@ -516,8 +518,22 @@ function addAdhocDevice() {
 async function refreshUpgrade() {
   try {
     const d = await api("/api/state");
-    renderDevices(d.rows || []);
+    const sig = (d.rows || []).map(r =>
+      [r.key, r.phase, r.detail, r.pct, r.label, r.ip,
+       (r.diagnosis || {}).cause, Math.floor((r.elapsed || 0) / 5),
+       (r.log || []).slice(-1)[0]].join("~")).join("|");
+    if (sig !== state.liveSig) {
+      state.liveSig = sig;
+      renderDevices(d.rows || []);
+    }
     renderDiagnostics();
+    const agents = d.agents || {};
+    const agentLine = $("#live-agents");
+    if (agentLine) {
+      agentLine.textContent =
+        `transfer ${agents.active_transfers || 0}/${agents.transfer_slots || 0}` +
+        ` · install ${agents.active_installs || 0}/${agents.install_workers || 0}`;
+    }
     const run = d.run || {};
     const total = (d.rows || []).length;
     $("#live-count").textContent = total + " device(s)";
@@ -1021,6 +1037,9 @@ async function renderDiagnostics() {
   try {
     const d = await api("/api/diagnostics");
     const rows = d.devices || [];
+    const sig = JSON.stringify(rows);
+    if (sig === state.diagSig) return;
+    state.diagSig = sig;
     if (!rows.length) {
       card.style.display = "none";
       return;
@@ -1618,7 +1637,7 @@ async function showDeviceLog(host) {
 /*  topology map                                                       */
 /* ------------------------------------------------------------------ */
 const MAP = { data: null, box: null, content: null, drag: null,
-              showPorts: true, showEndpoints: false };
+              showPorts: false, showEndpoints: false };
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 function svgEl(name, attrs, text) {
@@ -1784,7 +1803,8 @@ function applyMapBox() {
   svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
   // port tags are unreadable at overview scale; show them once zoomed in
   const scale = svg.clientWidth ? svg.clientWidth / MAP.box.w : 0;
-  svg.classList.toggle("zoom-detail", MAP.showPorts && scale >= 0.7);
+  svg.classList.toggle("zoom-detail", scale >= 0.7);
+  svg.classList.toggle("show-ports", MAP.showPorts);
 }
 
 const MAP_ROLE_NAME = { 2: "CORE", 1: "DIST", 0: "ACCESS" };
@@ -1850,15 +1870,15 @@ function renderMap() {
     const ports = [link.a_port, link.b_port].filter(Boolean).join(" ↔ ");
     if (ports) {
       const label = cut(ports, 26);
-      const width = label.length * 5.9 + 12;
+      const width = label.length * 6.5 + 14;
       const lx = (x1 + x2) / 2, ly = (y1 + y2) / 2;
       const tag = svgEl("g", { class: "link-tag" });
       tag.appendChild(svgEl("rect", {
-        x: lx - width / 2, y: ly - 8.5, width: width, height: 16, rx: 4,
+        x: lx - width / 2, y: ly - 9.5, width: width, height: 19, rx: 5,
         class: "link-tag-bg",
       }));
       tag.appendChild(svgEl("text", {
-        x: lx, y: ly + 3, "text-anchor": "middle", class: "link-label",
+        x: lx, y: ly + 3.5, "text-anchor": "middle", class: "link-label",
       }, label));
       linkLayer.appendChild(tag);
     }
@@ -1990,6 +2010,19 @@ function resetMapView() {
   applyMapBox();
 }
 
+function mapZoomTo(scale) {
+  if (!MAP.box || !MAP.content) return;
+  const svg = $("#map-svg");
+  const target = Math.max(MAP.content.width / 8,
+                         Math.min(MAP.content.width, svg.clientWidth / scale));
+  const keep = target / MAP.box.w;
+  const cx = MAP.box.x + MAP.box.w / 2;
+  const cy = MAP.box.y + MAP.box.h / 2;
+  MAP.box = { x: cx - (cx - MAP.box.x) * keep, y: cy - (cy - MAP.box.y) * keep,
+              w: target, h: MAP.box.h * keep };
+  applyMapBox();
+}
+
 function mapZoom(factor) {
   if (!MAP.box || !MAP.content) return;
   const box = MAP.box;
@@ -2094,7 +2127,7 @@ function exportMapSvg() {
     ".link-tag{opacity:0}" +
     ".link-tag-bg{fill:#0b1220;stroke:#26344e}" +
     ".link-label{fill:#b7c2d8;font:9.5px ui-monospace,monospace}" +
-    ".map-link:hover+.link-tag,#map-svg.zoom-detail .link-tag{opacity:1}" +
+    ".map-link:hover+.link-tag,#map-svg.zoom-detail .link-tag,#map-svg.show-ports .link-tag{opacity:1}" +
     ".layer-label{fill:#5f6d88;font:600 9px sans-serif;letter-spacing:1.4px}" +
     "text{paint-order:stroke;stroke:#0b1220;stroke-width:3px;stroke-linejoin:round}";
   const background = svgEl("rect", {
@@ -2411,7 +2444,13 @@ function wire() {
   $("#map-zoom-out").addEventListener("click", () => mapZoom(1.25));
   $("#map-ports").addEventListener("change", ev => {
     MAP.showPorts = ev.target.checked;
-    if (MAP.data) renderMap();
+    if (!MAP.data) return;
+    renderMap();
+    if (MAP.showPorts) {
+      const svg = $("#map-svg");
+      const scale = svg.clientWidth ? svg.clientWidth / MAP.box.w : 1;
+      if (scale < 0.7) mapZoomTo(0.85);
+    }
   });
   $("#map-endpoints").addEventListener("change", ev => {
     MAP.showEndpoints = ev.target.checked;
