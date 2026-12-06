@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -266,16 +266,19 @@ NON_RETRYABLE_PREFIXES = (
 # ===========================================================================
 TRANSFER_SLOTS = 5
 INSTALL_WORKERS = 10
-# One switch reloads at a time by default: reloading two ends of the same
-# link (or a parent while its children are still upgrading) is what makes
-# downstream switches go unreachable in the middle of a run.
-MAX_CONCURRENT_REBOOTS = 1
+# 0 = every switch in the wave reloads once the whole wave has transferred
+# and passed MD5 (the barrier model).  A positive number throttles reloads
+# to that many at a time.
+MAX_CONCURRENT_REBOOTS = 0
+MD5_BARRIER_SEC = 3600
 REBOOT_GATE: Optional[threading.Semaphore] = None
 
 
-def _reboot_gate() -> threading.Semaphore:
+def _reboot_gate() -> Optional[threading.Semaphore]:
     global REBOOT_GATE
-    limit = max(1, int(MAX_CONCURRENT_REBOOTS))
+    limit = int(MAX_CONCURRENT_REBOOTS)
+    if limit <= 0:
+        return None
     if REBOOT_GATE is None or getattr(REBOOT_GATE, "_limit", None) != limit:
         REBOOT_GATE = threading.Semaphore(limit)
         REBOOT_GATE._limit = limit  # type: ignore[attr-defined]
@@ -3540,25 +3543,36 @@ def transfer_firmware(dev: Any, user: str, pw: str, fw_file: str,
                 % (attempt, TRANSFER_RETRY_ATTEMPTS, fw_file))
         _remote_delete(dev.ip, user, pw, fw_file, host, enable_pw)
         last = {"ok": False, "error": "no transfer method available"}
+        errs: List[str] = []
+
+        def _note(label: str, res: Dict[str, Any]) -> Dict[str, Any]:
+            if not res.get("ok"):
+                errs.append("%s: %s" % (label, res.get("error") or "failed"))
+            return res
+
         if SFTP_FIRST and paramiko is not None:
-            last = _sftp_transfer(dev.ip, user, pw, local_path, fw_file, host)
+            last = _note("sftp", _sftp_transfer(dev.ip, user, pw, local_path, fw_file, host))
         if not last.get("ok") and paramiko is not None:
             if SFTP_FIRST:
                 dev_log(host, "WARN", "SFTP failed (%s); trying SCP" % last.get("error"))
             set_phase(host, "TRANSFER", "scp push %d/%d" % (attempt, TRANSFER_RETRY_ATTEMPTS))
-            last = _scp_push(dev.ip, user, pw, local_path, fw_file, host)
+            last = _note("scp", _scp_push(dev.ip, user, pw, local_path, fw_file, host))
         if not last.get("ok") and USE_PSCP:
             dev_log(host, "WARN", "SCP failed (%s); trying pscp" % last.get("error"))
             set_phase(host, "TRANSFER", "pscp %d/%d" % (attempt, TRANSFER_RETRY_ATTEMPTS))
             hostkey = _remote_host_key(dev.ip, user, pw)
-            last = _pscp_run_once(dev.ip, user, pw, local_path, fw_file, host, hostkey)
+            last = _note("pscp", _pscp_run_once(dev.ip, user, pw, local_path,
+                                                fw_file, host, hostkey))
             if last.get("retry_with_pw"):
-                last = _pscp_run_once(dev.ip, user, pw, local_path, fw_file, host,
-                                      hostkey)
+                last = _note("pscp", _pscp_run_once(dev.ip, user, pw, local_path,
+                                                    fw_file, host, hostkey))
         if not last.get("ok") and paramiko is not None and not SFTP_FIRST:
             dev_log(host, "WARN", "pscp failed (%s); trying SFTP" % last.get("error"))
             set_phase(host, "TRANSFER", "sftp %d/%d" % (attempt, TRANSFER_RETRY_ATTEMPTS))
-            last = _sftp_transfer(dev.ip, user, pw, local_path, fw_file, host)
+            last = _note("sftp", _sftp_transfer(dev.ip, user, pw, local_path,
+                                                fw_file, host))
+        if not last.get("ok") and errs:
+            last["error"] = ("all methods failed — " + "; ".join(errs))[:400]
         if last.get("ok"):
             remote_size = _remote_file_size(dev.ip, user, pw, fw_file, host)
             if remote_size is not None and abs(remote_size - local_size) > 4096:
@@ -4530,9 +4544,9 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
             platform = (pre.get("platform") or "").lower()
             method = TRANSFER_METHOD
             if method == "auto":
-                # classic IOS has no usable SSH window: FTP moves the image
-                # without crypto on the data path
-                method = "ftp" if platform == "classic" else "scp"
+                # FTP for every platform: no SSH window, no crypto on the
+                # data path, and a 478 MB IOS-XE image survives the pull.
+                method = "ftp"
             result["method"] = method
             pull_method = method in ("tftp", "ftp")
             if pull_method:
@@ -4603,13 +4617,24 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
 
 
 def install_worker(dev: Device, user: str, pw: str, transfer_result: Dict[str, Any],
-                   location_name: str, enable_pw: str = "") -> Tuple[bool, Device, str, float, Dict[str, Any]]:
+                   location_name: str, enable_pw: str = "",
+                   barrier: Any = None) -> Tuple[bool, Device, str, float, Dict[str, Any]]:
     """Install phase for one device.  Always returns a 5-tuple, never raises."""
     started = time.time()
     host = dev_key(dev)
     detail: Dict[str, Any] = {"hostname": host, "location": location_name, "state": ""}
     conn = None
+    gate = None
     gate_held = False
+    barrier_used = False
+
+    def _pass_barrier() -> None:
+        nonlocal barrier_used
+        if barrier is None or barrier_used:
+            return
+        barrier_used = True
+        _await_barrier(barrier)
+
     try:
         if SHUTDOWN_REQ.is_set():
             return (False, dev, "shutdown requested", round(time.time() - started, 1), detail)
@@ -4649,19 +4674,23 @@ def install_worker(dev: Device, user: str, pw: str, transfer_result: Dict[str, A
             if not md5_ok:
                 dev_log(host, "ERROR", msg)
                 update_record(host, status="FAILED", error=msg)
+                _pass_barrier()
                 _disconnect(conn)
                 return (False, dev, msg, round(time.time() - started, 1), detail)
             dev_log(host, "OK", msg)
 
-        # Only one switch reloads at a time (configurable).  Transfers keep
-        # running in parallel; this gate covers the install and the reboot.
+        # The whole wave finishes transfer and MD5 before any of it reloads.
+        _pass_barrier()
+
+        # Optional throttle: 0 means the wave reloads together.
         gate = _reboot_gate()
-        set_phase(host, "QUEUE", "waiting for a reload slot")
-        while not gate.acquire(timeout=5):
-            if SHUTDOWN_REQ.is_set():
-                return (False, dev, "shutdown requested",
-                        round(time.time() - started, 1), detail)
-        gate_held = True
+        if gate is not None:
+            set_phase(host, "QUEUE", "waiting for a reload slot")
+            while not gate.acquire(timeout=5):
+                if SHUTDOWN_REQ.is_set():
+                    return (False, dev, "shutdown requested",
+                            round(time.time() - started, 1), detail)
+            gate_held = True
 
         if (transfer_result.get("pre") or {}).get("platform") == "classic":
             set_phase(host, "INSTALL", "classic IOS bundle upgrade")
@@ -4726,8 +4755,9 @@ def install_worker(dev: Device, user: str, pw: str, transfer_result: Dict[str, A
                       duration_sec=round(time.time() - started, 1))
         return (False, dev, message, round(time.time() - started, 1), detail)
     finally:
+        _pass_barrier()
         _disconnect(conn)
-        if gate_held:
+        if gate_held and gate is not None:
             gate.release()
 
 
@@ -4948,10 +4978,11 @@ def _collect_install_futures(ifut: Dict[Any, Any], results: List[Tuple[Any, ...]
 
 
 def _run_transfer_phase(devices: List[Device], ctx: RunCtx, workers: int,
-                        ifut: Dict[Any, Any], results: List[Tuple[Any, ...]],
-                        install_pool: ThreadPoolExecutor) -> None:
+                        results: List[Tuple[Any, ...]]) -> List[Tuple[Any, Any]]:
+    """Transfer every device in the wave; return the ones ready to install."""
+    completed: List[Tuple[Any, Any]] = []
     if not devices:
-        return
+        return completed
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         futures = {pool.submit(transfer_worker, dev, ctx.user, ctx.pw, ctx.location,
                                ctx.enable_pw): dev for dev in devices}
@@ -4974,11 +5005,20 @@ def _run_transfer_phase(devices: List[Device], ctx: RunCtx, workers: int,
                 if tres.get("dry_run"):
                     results.append((True, dev, "", tres.get("duration", 0.0), {"dry_run": True}))
                     continue
-                fut2 = install_pool.submit(install_worker, dev, ctx.user, ctx.pw, tres,
-                                           ctx.location, ctx.enable_pw)
-                ifut[fut2] = dev
+                completed.append((dev, tres))
             if SHUTDOWN_REQ.is_set() and not done:
                 break
+    return completed
+
+
+def _await_barrier(barrier: Any) -> None:
+    """Hold a switch at the wave barrier until its siblings finish MD5."""
+    if barrier is None:
+        return
+    try:
+        barrier.wait(timeout=MD5_BARRIER_SEC)
+    except Exception:
+        pass
 
 
 def run_location(location: str, devices: List[Device], ctx: RunCtx,
@@ -5010,14 +5050,24 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
     results: List[Tuple[Any, ...]] = []
     ifut: Dict[Any, Any] = {}
     install_pool = ThreadPoolExecutor(max_workers=INSTALL_WORKERS, thread_name_prefix="install")
+    def _submit_installs(pairs: List[Tuple[Any, Any]]) -> None:
+        """Queue the wave's installs together; MD5 acts as the barrier."""
+        ready = [(dev, tres) for dev, tres in pairs if tres.get("ok") and not tres.get("dry_run")]
+        barrier = threading.Barrier(len(ready)) if len(ready) > 1 else None
+        for dev, tres in sorted(ready,
+                                key=lambda item: -(getattr(item[0], "hop", None) or -1)):
+            fut2 = install_pool.submit(install_worker, dev, ctx.user, ctx.pw, tres,
+                                       location, ctx.enable_pw, barrier)
+            ifut[fut2] = dev
+
     def _run_batch(batch: List[Any]) -> bool:
-        """One rollout wave: transfer + install, then return abort-gate state."""
+        """One rollout wave: transfer + verify the whole wave, then reload."""
         if not batch:
             return False
         small = [d for d in batch if not is_large_model(d.model_hint)]
         large = [d for d in batch if is_large_model(d.model_hint)]
         if SERIAL_TRANSFER_LARGE_MODELS and large:
-            _run_transfer_phase(small, ctx, TRANSFER_SLOTS, ifut, results, install_pool)
+            _submit_installs(_run_transfer_phase(small, ctx, TRANSFER_SLOTS, results))
             _collect_install_futures(ifut, results, location)
             if _abort_gate(results, location):
                 for dev in large:
@@ -5025,9 +5075,9 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
                     set_phase(dev_key(dev), "SKIPPED", "abort gate")
                     results.append((False, dev, "abort gate tripped", 0.0, {}))
                 return True
-            _run_transfer_phase(large, ctx, LARGE_MODEL_PARALLEL, ifut, results, install_pool)
+            _submit_installs(_run_transfer_phase(large, ctx, LARGE_MODEL_PARALLEL, results))
         else:
-            _run_transfer_phase(batch, ctx, TRANSFER_SLOTS, ifut, results, install_pool)
+            _submit_installs(_run_transfer_phase(batch, ctx, TRANSFER_SLOTS, results))
         _collect_install_futures(ifut, results, location)
         return _abort_gate(results, location)
 
@@ -5081,7 +5131,7 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
             SHUTDOWN_REQ.wait(RETRY_DELAY_SEC)
             if SHUTDOWN_REQ.is_set():
                 break
-            _run_transfer_phase(retry_devs, ctx, TRANSFER_SLOTS, ifut, results, install_pool)
+            _submit_installs(_run_transfer_phase(retry_devs, ctx, TRANSFER_SLOTS, results))
             _collect_install_futures(ifut, results, location)
     finally:
         install_pool.shutdown(wait=True)
@@ -6325,9 +6375,13 @@ def run_validation(verbose: bool = True) -> int:
 
     def t_auto_transfer_method() -> bool:
         src = inspect.getsource(transfer_worker)
-        return '"ftp" if platform == "classic" else "scp"' in src
+        return 'if method == "auto":' in src and 'method = "ftp"' in src
 
-    add("auto transfer picks per platform", t_auto_transfer_method)
+    def t_wave_barrier() -> bool:
+        return "threading.Barrier" in inspect.getsource(run_location)
+
+    add("auto transfer pulls over FTP", t_auto_transfer_method)
+    add("wave barrier before reload", t_wave_barrier)
     add("topology hop depth", t_topology_hops)
     add("ssh bulk tuning tiers", t_ssh_bulk_tiers)
     add("ssh bulk revert", t_ssh_bulk_revert)

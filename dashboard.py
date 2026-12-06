@@ -108,7 +108,7 @@ SETTINGS = {
     "transfer_slots": 5,
     "install_workers": 10,
     "large_slots": 3,
-    "reboot_slots": 1,
+    "reboot_slots": 0,
     "staged_rollout": True,
     "auth_token": "",
 }
@@ -1055,7 +1055,7 @@ def agent_counts() -> Dict[str, Any]:
         "transfer_slots": int(SETTINGS.get("transfer_slots", orch.TRANSFER_SLOTS)),
         "install_workers": int(SETTINGS.get("install_workers", orch.INSTALL_WORKERS)),
         "large_slots": int(SETTINGS.get("large_slots", orch.LARGE_MODEL_PARALLEL)),
-        "reboot_slots": int(SETTINGS.get("reboot_slots", 1)),
+        "reboot_slots": int(SETTINGS.get("reboot_slots", 0)),
         "active_transfers": active,
         "tftp_active": len(orch.tftp_server_status().get("active") or []),
         "ftp_active": len(orch.ftp_server_status().get("active") or []),
@@ -1722,7 +1722,7 @@ def apply_run_settings(locations: List[str]) -> None:
     orch.TRANSFER_SLOTS = max(1, int(SETTINGS.get("transfer_slots", 5)))
     orch.INSTALL_WORKERS = max(1, int(SETTINGS.get("install_workers", 10)))
     orch.LARGE_MODEL_PARALLEL = max(1, int(SETTINGS.get("large_slots", 3)))
-    orch.MAX_CONCURRENT_REBOOTS = max(1, int(SETTINGS.get("reboot_slots", 1)))
+    orch.MAX_CONCURRENT_REBOOTS = max(0, int(SETTINGS.get("reboot_slots", 0)))
     orch.LARGE_SEM = threading.BoundedSemaphore(orch.LARGE_MODEL_PARALLEL)
     orch.STAGED_ROLLOUT = bool(SETTINGS.get("staged_rollout", True))
     plans = read_rollout()
@@ -2263,7 +2263,8 @@ class Handler(BaseHTTPRequestHandler):
                             "reboot_slots"):
                     if body.get(key) is not None:
                         try:
-                            SETTINGS[key] = max(1, min(50, int(body[key])))
+                            low = 0 if key == "reboot_slots" else 1
+                            SETTINGS[key] = max(low, min(50, int(body[key])))
                         except Exception:
                             pass
                 if "staged_rollout" in body:

@@ -30,8 +30,8 @@ created next to the executable on first run.
   window-size` on IOS-XE, `ip ssh window-size` on classic), then reverted
 - Built-in TFTP server (RFC 1350, read-only)
 - Built-in FTP server (passive mode, read-only)
-- **Auto** method: classic IOS pulls over FTP (no SSH crypto in the data
-  path, much faster on 2960X), IOS-XE uses SCP push, with a fallback
+- **Auto** method: every switch pulls over FTP (no SSH crypto or window in
+  the data path), falling back to SCP push if the pull fails
 - SCP collector that receives images and configs pushed from a switch
 - Configurable transfer slots, install workers and large-model slots
 
@@ -53,8 +53,8 @@ created next to the executable on first run.
 **Change control**
 - Rollout order: switches farthest from the core first (LLDP/CDP depth from
   the pre-scan), then distribution, core last
-- One switch reloads at a time by default, so a parent reboot never takes
-  downstream switches offline mid-run; raise it on the Transfers page
+- A wave transfers and hash-verifies every switch first, then reloads the
+  wave together; set "Simultaneous reloads" to throttle it (0 = whole wave)
 - Manual tier override per device, saved per location
 - Optional change-ticket requirement
 - Optional webhook notification (counts only by default)

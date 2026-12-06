@@ -1179,7 +1179,7 @@ async function loadAgents() {
     $("#ag-input-slots").value = s.transfer_slots || 5;
     $("#ag-input-workers").value = s.install_workers || 10;
     $("#ag-input-large").value = s.large_slots || 3;
-    $("#ag-input-reboot").value = s.reboot_slots || 1;
+    $("#ag-input-reboot").value = s.reboot_slots != null ? s.reboot_slots : 0;
     $("#ag-input-staged").checked = s.staged_rollout !== false;
   } catch (err) { /* ignore */ }
 }
@@ -1190,7 +1190,7 @@ async function saveAgents() {
       transfer_slots: Number($("#ag-input-slots").value) || 5,
       install_workers: Number($("#ag-input-workers").value) || 10,
       large_slots: Number($("#ag-input-large").value) || 3,
-      reboot_slots: Number($("#ag-input-reboot").value) || 1,
+      reboot_slots: Math.max(0, Number($("#ag-input-reboot").value) || 0),
       staged_rollout: $("#ag-input-staged").checked,
     }});
     toast("Transfer agents saved", "ok");

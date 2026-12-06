@@ -312,7 +312,7 @@
           <label class="field"><span>Transfer slots</span><input id="ag-input-slots" type="number" min="1" max="50" value="5"></label>
           <label class="field"><span>Install workers</span><input id="ag-input-workers" type="number" min="1" max="50" value="10"></label>
           <label class="field"><span>Large-model slots</span><input id="ag-input-large" type="number" min="1" max="50" value="3"></label>
-          <label class="field"><span>Simultaneous reloads</span><input id="ag-input-reboot" type="number" min="1" max="10" value="1"></label>
+          <label class="field"><span>Simultaneous reloads (0 = wave)</span><input id="ag-input-reboot" type="number" min="0" max="50" value="0"></label>
           <label class="check"><input type="checkbox" id="ag-input-staged" checked> Staged rollout</label>
           <button class="btn btn-primary" id="ag-save">Save agents</button>
           <span class="hint" id="ag-hint">0 busy · 0 pull sessions · 0 SCP files</span>
