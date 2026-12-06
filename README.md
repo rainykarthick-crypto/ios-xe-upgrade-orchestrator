@@ -14,13 +14,17 @@ created next to the executable on first run.
 **Upgrade engine**
 - IOS-XE install mode (`install add` / `activate` / `commit`) for Catalyst
   9200 / 9200L / 9200CX / 9300 / 9500
-- Classic IOS bundle upgrades for WS-C2960X (boot variable, reload, verify,
-  automatic rollback to the previous image)
+- Classic IOS bundle upgrades for WS-C2960X and Catalyst C1000 (boot variable,
+  reload, verify, automatic rollback to the previous image)
 - Stacked 2960X through `archive download-sw` over TFTP/FTP
 - State-driven install loop, no fixed sleeps; one command per poll
 - MD5 verification, post-reboot version check, config drift detection
 - A switch already running the target is marked VERIFIED and skipped: no image
   transfer, no reload
+- The running config is written before `install add`, and an install that is
+  refused for an unsaved config saves it and retries automatically
+- When an inventory entry gives only an IP, the switch's own hostname from
+  `show version` becomes its name and the backup file name
 - A transfer that stops reporting progress for 10 minutes is abandoned and
   marked FAILED, so one dead session cannot hold the whole wave
 - A device that refuses privilege 15 is skipped with a hint (NX-OS is not

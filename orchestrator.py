@@ -168,14 +168,14 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.9.1"
+VERSION = "1.9.2"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
 # Classic IOS bundle platforms.  These have no install engine: the image is a
 # single .bin selected through the BOOT variable.
 CLASSIC_TARGET_VERSION = "15.2(7)E14"
-CLASSIC_MODEL_PREFIXES = ("WS-C2960X",)
+CLASSIC_MODEL_PREFIXES = ("WS-C2960X", "C1000")
 
 # Transfer method: "scp" pushes the file from this PC; "tftp" starts the
 # built-in TFTP server and has the switch pull the file itself.
@@ -204,6 +204,7 @@ DEFAULT_LOCATIONS: List[str] = []
 #  "C9200CX"/"C9200L" are matched before the shorter "C9200" prefix.
 # ---------------------------------------------------------------------------
 MODEL_FIRMWARE_MAP: Tuple[Tuple[str, str, str], ...] = (
+    ("C1000", "c1000-universalk9-mz.152-7.E11.bin", "15.2(7)E11"),
     ("WS-C2960X", "c2960x-universalk9-mz.152-7.E14.bin", CLASSIC_TARGET_VERSION),
     ("WS-C3650", "cat3k_caa-universalk9.16.12.12.SPA.bin", "16.12.12"),
     ("WS-C3850", "cat3k_caa-universalk9.16.12.12.SPA.bin", "16.12.12"),
@@ -215,6 +216,7 @@ MODEL_FIRMWARE_MAP: Tuple[Tuple[str, str, str], ...] = (
 )
 
 MODEL_FAMILY_MAP: Dict[str, Tuple[str, Optional[str]]] = {
+    "C1000": ("classic", ".152-7.E11"),
     "WS-C2960X": ("classic", ".152-7.E14"),
     "WS-C3650": ("full", None),
     "WS-C3850": ("full", None),
@@ -1149,6 +1151,19 @@ def set_system_awake(awake: bool) -> None:
         ctypes.windll.kernel32.SetThreadExecutionState(flags)
     except Exception:
         pass
+
+
+def _save_running_config(conn: Any, host: str) -> bool:
+    """Write the running config to startup; install add refuses an unsaved one."""
+    out, why = _send_long(conn, "write memory", 300, host)
+    if why in ("dead", "shutdown"):
+        dev_log(host, "WARN", "write memory: session lost")
+        return False
+    text = out or ""
+    ok = "[OK]" in text or "Building configuration" in text
+    dev_log(host, "OK" if ok else "WARN",
+            "write memory: %s" % ("saved" if ok else text.strip()[-80:]))
+    return ok
 
 
 def _disconnect(conn: Any, release: bool = True) -> None:
@@ -2562,6 +2577,15 @@ def ensure_priv15(conn: Any, host: str) -> bool:
     return False
 
 
+_HOST_UPTIME_RE = re.compile(r"^\s*(\S+)\s+uptime is\b", re.M)
+
+
+def parse_hostname(version_out: str) -> str:
+    """The switch's own name from ``show version`` (first line before uptime)."""
+    match = _HOST_UPTIME_RE.search(version_out or "")
+    return match.group(1).strip() if match else ""
+
+
 def precheck_device(conn: Any, host: str, ip: str = "") -> Dict[str, Any]:
     """Read model, version, flash space and boot mode before touching anything."""
     info: Dict[str, Any] = {"ok": False, "error": "", "model": "", "version": "",
@@ -2574,6 +2598,7 @@ def precheck_device(conn: Any, host: str, ip: str = "") -> Dict[str, Any]:
             info["error"] = "unreachable: empty show version"
             return info
         info["version"] = parse_running_version(ver_out)
+        info["hostname"] = parse_hostname(ver_out)
         info["model"] = parse_model(ver_out) or info.get("model", "")
         if not info["model"]:
             info["model"] = "UNKNOWN"
@@ -2892,7 +2917,8 @@ def _classic_archive_upgrade(conn: Any, dev: Any, host: str, user: str, pw: str,
         dev_log(host, "OK" if health_ok else "WARN", "post-reboot health: %s" % health_msg)
         post_cfg = _sh(check_conn, "show running-config", 180, host)
         save_config_snapshot(check_conn, host, getattr(dev, "location", ""),
-                             getattr(dev, "ip", ""), "post", post_cfg)
+                             getattr(dev, "ip", ""), "post", post_cfg,
+                             name=getattr(dev, "device_name", ""))
         if pre_config and not SKIP_CONFIG_DRIFT_CHECK:
             drift = config_diff(pre_config, post_cfg)
             if drift:
@@ -2979,7 +3005,8 @@ def run_classic_upgrade(conn: Any, dev: Any, host: str, user: str, pw: str,
         dev_log(host, "OK" if health_ok else "WARN", "post-reboot health: %s" % health_msg)
         post_cfg = _sh(check_conn, "show running-config", 180, host)
         save_config_snapshot(check_conn, host, getattr(dev, "location", ""),
-                             getattr(dev, "ip", ""), "post", post_cfg)
+                             getattr(dev, "ip", ""), "post", post_cfg,
+                             name=getattr(dev, "device_name", ""))
         if pre_config and not SKIP_CONFIG_DRIFT_CHECK:
             drift = config_diff(pre_config, post_cfg)
             if drift:
@@ -3076,12 +3103,13 @@ def _safe_path_part(value: str) -> str:
 
 
 def save_config_snapshot(conn: Any, host: str, location: str, ip: str,
-                         suffix: str, text: str = "") -> str:
-    """Write backups\\<location>\\<ip>\\<host>_<run>_<suffix>.cfg.
+                         suffix: str, text: str = "", name: str = "") -> str:
+    """Write backups\\<location>\\<ip>\\<device-name>_<run>_<suffix>.cfg.
 
     Location and IP are part of the path so a fleet of several hundred
     switches stays navigable, and the same hostname at two sites can never
-    overwrite the other's snapshot.
+    overwrite the other's snapshot.  ``name`` is the name the switch calls
+    itself, which may differ from the inventory key.
     """
     if not text:
         text = _sh(conn, "show running-config", 180, host)
@@ -3089,7 +3117,8 @@ def save_config_snapshot(conn: Any, host: str, location: str, ip: str,
         return ""
     folder = (BACKUP_DIR / _safe_path_part(location or "adhoc")
               / _safe_path_part(ip or "no-ip"))
-    path = folder / ("%s_%s_%s.cfg" % (_safe_path_part(host), RUN_ID, suffix))
+    path = folder / ("%s_%s_%s.cfg"
+                     % (_safe_path_part(name or host), RUN_ID, suffix))
     try:
         _ensure_dir(folder)
         with open(path, "w", encoding="utf-8", errors="replace") as fh:
@@ -3101,11 +3130,12 @@ def save_config_snapshot(conn: Any, host: str, location: str, ip: str,
         return ""
 
 
-def backup_config(conn: Any, host: str, location: str = "", ip: str = "") -> str:
+def backup_config(conn: Any, host: str, location: str = "", ip: str = "",
+                  name: str = "") -> str:
     """Snapshot the running config before anything is changed."""
     text = _sh(conn, "show running-config", 90, host)
     if text:
-        save_config_snapshot(conn, host, location, ip, "pre", text)
+        save_config_snapshot(conn, host, location, ip, "pre", text, name=name)
         dev_live_log(host, "backup: %d config line(s) saved" % len(text.splitlines()))
     else:
         dev_log(host, "WARN", "running-config came back empty; backup skipped")
@@ -4171,6 +4201,7 @@ def run_state_machine(conn: Any, host: str, ip: str, user: str, pw: str,
     and the caller must wait for the device and reconnect.
     """
     deadline = time.time() + STATE_MACHINE_DEADLINE
+    _save_running_config(conn, host)
     while True:
         if SHUTDOWN_REQ.is_set():
             return (False, "shutdown requested", conn)
@@ -4269,7 +4300,15 @@ def run_state_machine(conn: Any, host: str, ip: str, user: str, pw: str,
                 if conn is None:
                     return (False, "unreachable during install add", None)
             elif why == "fastfail":
-                if "INSTALL_BUSY" in (out or "").upper():
+                upper = (out or "").upper()
+                if ("SYSTEM CONFIGURATION HAS BEEN MODIFIED" in upper
+                        or "SAVE CONFIGURATION" in upper):
+                    dev_log(host, "WARN", "install add refused: unsaved configuration; "
+                                          "saving and retrying")
+                    _save_running_config(conn, host)
+                    SHUTDOWN_REQ.wait(3)
+                    continue
+                if "INSTALL_BUSY" in upper or "ALREADY IN PROGRESS" in upper:
                     # the install engine is still locked from an earlier
                     # attempt; abort it, let it settle and try again
                     dev_log(host, "WARN", "install engine busy; aborting and retrying")
@@ -4370,7 +4409,8 @@ def wait_reboot_and_verify(ip: str, target_ver: str, host: str, user: str, pw: s
     if device is not None:
         post_config = _sh(conn, "show running-config", 180, host)
         save_config_snapshot(conn, host, getattr(device, "location", ""),
-                             getattr(device, "ip", ""), "post", post_config)
+                             getattr(device, "ip", ""), "post", post_config,
+                             name=getattr(device, "device_name", ""))
 
     if pre_config and not SKIP_CONFIG_DRIFT_CHECK:
         if not post_config:
@@ -4403,6 +4443,7 @@ class Device:
     # name (several switches literally called "Switch").
     state_key: str = ""
     state_label: str = ""
+    device_name: str = ""
 
     def to_row(self) -> Dict[str, Any]:
         return {"hostname": self.hostname, "ip": self.ip, "model": self.model or self.model_hint,
@@ -4427,9 +4468,9 @@ _CKPT_SEEN: Dict[str, str] = {}
 RECORD_FIELDS = ["hostname", "ip", "location", "model", "status", "stage",
                  "start_version", "target_version", "post_version", "fw_file",
                  "rollback_image", "md5_ok", "boot_ok", "commit_ok",
-                 "install_started", "reboot_detected", "verify_pending",
-                 "clock_corrected", "config_diff_lines", "duration_sec",
-                 "attempts", "error"]
+                 "device_name", "install_started", "reboot_detected",
+                 "verify_pending", "clock_corrected", "config_diff_lines",
+                 "duration_sec", "attempts", "error"]
 
 
 def dev_key(dev: Any) -> str:
@@ -4639,6 +4680,9 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
         ssh_tune(conn, host, dev.model)
         cheap_crypto(conn, host, dev.start_version)
         ssh_bulk_tuning(conn, host, dev.start_version)
+        # install add refuses to run while the running config is unsaved, and
+        # the locks/tuning above have just changed it.
+        _save_running_config(conn, host)
         if _ver_tuple(dev.start_version) != (0, 0, 0):
             result["syntax"] = classify_install_syntax(_ver_tuple(dev.start_version))
 
@@ -4646,8 +4690,21 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
         result["clock_corrected"] = fix_clock_drift(conn, host)
         update_record(host, clock_corrected=bool(result["clock_corrected"]))
 
+        discovered = (pre.get("hostname") or "").strip()
+        if discovered:
+            dev.device_name = discovered
+            if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", dev.hostname or ""):
+                # inventory gave only an address; show the switch's own name
+                dev.state_label = discovered
+                with STATE_LOCK:
+                    info = DEV_INFO.get(dev_key(dev))
+                    if info is not None:
+                        info["label"] = discovered
+        update_record(host, device_name=dev.device_name)
+
         set_phase(host, "PRE-CHECK", "backing up config")
-        result["pre_config"] = backup_config(conn, host, dev.location, dev.ip)
+        result["pre_config"] = backup_config(conn, host, dev.location, dev.ip,
+                                             name=dev.device_name)
         dev_live_log(host, "precheck: %s %s, %d member(s), image %s"
                      % (dev.model or "?", dev.start_version or "?",
                         result.get("members", 1), dev.fw_file or "?"))
@@ -6709,6 +6766,21 @@ def run_validation(verbose: bool = True) -> int:
         src = inspect.getsource(wait_reboot_and_verify)
         return "boot variable" in src and "install summary" in src
 
+    def t_c1000_support() -> bool:
+        fw, target = pick_firmware("C1000-48P-4G-L")
+        return fw.startswith("c1000-universalk9") and is_classic_ios("C1000-48P-4G-L")
+
+    def t_hostname_parse() -> bool:
+        return (parse_hostname("BSL-DADRA-MANIT-SW2 uptime is 4 days") == "BSL-DADRA-MANIT-SW2"
+                and parse_hostname("") == "")
+
+    def t_save_before_install() -> bool:
+        src = inspect.getsource(run_state_machine)
+        return "_save_running_config" in src and "SYSTEM CONFIGURATION HAS BEEN MODIFIED" in src
+
+    add("c1000 support", t_c1000_support)
+    add("hostname from show version", t_hostname_parse)
+    add("config saved before install add", t_save_before_install)
     add("transfer stall watchdog", t_transfer_stall_watchdog)
     add("boot and commit verification", t_boot_and_commit_checks)
     add("change window deadline", t_window_deadline)
