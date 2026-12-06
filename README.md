@@ -39,6 +39,9 @@ created next to the executable on first run.
 - Topology map built from **both** LLDP and CDP, drawing managed switches only
 - Connection-safe upgrade plan: access leaves first, distribution next, core
   last, with a warning for every switch that is the only path to others
+- Live run view: one card per selected switch with its phase, IP and elapsed
+  time, plus a per-switch console. Every switch is listed as queued when the
+  run starts, and switches with the same name are kept apart by IP
 
 **Change control**
 - Rollout order: access switches first, distribution, core last

@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -353,6 +353,7 @@ PRESAVE_CONFIG = True
 
 # Lines our own temporary changes add; they must not be reported as drift.
 DRIFT_NOISE_PREFIXES = (
+    "!", "Current configuration", "Building configuration",
     "exec-timeout", "ip scp server enable", "ip http server",
     "ip http secure-server", "tftp-server", "no ip http",
     "ip ssh server algorithm", "ip ssh server algorithm kex",
@@ -483,6 +484,7 @@ SHUTDOWN_REQ = threading.Event()
 SHUTDOWN_COUNT = 0
 
 DEV_STATE: Dict[str, Dict[str, Any]] = {}
+DEV_INFO: Dict[str, Dict[str, str]] = {}
 STATE_LOCK = threading.RLock()
 
 TEMP_CHANGES: Dict[str, Dict[str, Any]] = {}
@@ -1766,7 +1768,7 @@ def verify_no_temp_changes(devices: List[Any], user: str, pw: str, location_name
     report: Dict[str, Any] = {}
     leftovers = 0
     for dev in devices:
-        host = getattr(dev, "hostname", str(dev))
+        host = dev_key(dev)
         with TEMP_LOCK:
             entry = TEMP_CHANGES.get(host, {})
             changes = list(entry.get("changes", []))
@@ -3518,7 +3520,17 @@ def _tftp_copy(conn: Any, host: str, url: str, remote_name: str,
         low = buf.lower()
         if ("error opening" in low or "%error" in low or "%tftp" in low
                 or "timed out" in low or "failed" in low_line):
-            return (False, _one_line(line, 160) or "tftp copy reported an error")
+            # The offending line is somewhere in the scrollback; the last line
+            # is usually just the prompt, which tells the operator nothing.
+            detail = ""
+            for candidate in reversed(buf.splitlines()):
+                text = candidate.strip()
+                if text and re.search(r"error opening|%error|%tftp|timed out|failed",
+                                      text, re.I):
+                    detail = _one_line(text, 200)
+                    break
+            return (False, detail or _one_line(line, 160)
+                    or "tftp copy reported an error")
         if _PROMPT_TAIL_RE.search(buf) and (now - last_data) >= PROMPT_QUIET_SEC:
             return (True, "copy completed")
         time.sleep(0.5)
@@ -4089,6 +4101,7 @@ class Device:
     # Unique per run: hostname alone collides when an inventory repeats a
     # name (several switches literally called "Switch").
     state_key: str = ""
+    state_label: str = ""
 
     def to_row(self) -> Dict[str, Any]:
         return {"hostname": self.hostname, "ip": self.ip, "model": self.model or self.model_hint,
@@ -4118,6 +4131,35 @@ RECORD_FIELDS = ["hostname", "ip", "status", "stage", "start_version", "target_v
 
 def dev_key(dev: Any) -> str:
     return getattr(dev, "state_key", "") or getattr(dev, "hostname", "")
+
+
+def assign_state_keys(devices: List[Any]) -> None:
+    """Give repeated hostnames a unique key and a readable label."""
+    counts: Dict[str, int] = {}
+    for dev in devices:
+        counts[dev.hostname] = counts.get(dev.hostname, 0) + 1
+    for dev in devices:
+        dev.state_label = dev.hostname
+        if counts.get(dev.hostname, 0) > 1:
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", dev.hostname)
+            dev.state_key = "%s_%s" % (safe, dev.ip)
+            tail = dev.ip.rsplit(".", 1)[-1] if dev.ip else "dup"
+            dev.state_label = "%s · %s" % (dev.hostname, tail)
+
+
+def register_devices(devices: List[Any]) -> None:
+    """Start a run with one empty state row per device, all queued."""
+    assign_state_keys(devices)
+    with STATE_LOCK:
+        DEV_STATE.clear()
+        DEV_INFO.clear()
+        now = time.time()
+        for dev in devices:
+            key = dev_key(dev)
+            DEV_STATE[key] = {"phase": "QUEUE", "detail": "queued", "start": now,
+                              "phase_since": now, "log": deque(maxlen=LIVE_LOG_PANEL_N)}
+            DEV_INFO[key] = {"hostname": dev.hostname, "ip": dev.ip or "",
+                             "label": dev.state_label or dev.hostname}
 
 
 def new_record(dev: Device, location: str) -> Dict[str, Any]:
@@ -4718,9 +4760,9 @@ def _run_transfer_phase(devices: List[Device], ctx: RunCtx, workers: int,
                             "error": _one_line("%s: %s" % (type(exc).__name__, exc)),
                             "conn": None, "host": dev.hostname, "ip": dev.ip}
                 if not tres.get("ok"):
-                    update_record(dev.hostname, status="FAILED", stage="TRANSFER",
+                    update_record(dev_key(dev), status="FAILED", stage="TRANSFER",
                                   error=tres.get("error", "transfer failed"))
-                    set_phase(dev.hostname, "FAILED", (tres.get("error") or "transfer failed")[:24])
+                    set_phase(dev_key(dev), "FAILED", (tres.get("error") or "transfer failed")[:24])
                     results.append((False, dev, tres.get("error", "transfer failed"), 0.0, {}))
                     continue
                 if tres.get("dry_run"):
@@ -4745,13 +4787,7 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
     targets = [d for d in devices if d.hostname not in skip]
     # Inventories often repeat a hostname ("Switch", "Core Switch"); give each
     # duplicate a unique key for live state, records and logs.
-    name_counts: Dict[str, int] = {}
-    for dev in targets:
-        name_counts[dev.hostname] = name_counts.get(dev.hostname, 0) + 1
-    for dev in targets:
-        if name_counts.get(dev.hostname, 0) > 1:
-            safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", dev.hostname)
-            dev.state_key = "%s_%s" % (safe_name, dev.ip)
+    assign_state_keys(targets)
     log_master("INFO", "location %s: %d device(s) queued" % (location, len(targets)))
     previous = load_checkpoint(location)
     if previous:
@@ -4759,7 +4795,10 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
                     % (location, previous.get("run_id", "?"),
                        len(previous.get("done", [])), len(previous.get("failed", []))))
     for dev in targets:
-        set_phase(dev.hostname, "QUEUE", "queued")
+        with STATE_LOCK:
+            DEV_INFO[dev_key(dev)] = {"hostname": dev.hostname, "ip": dev.ip or "",
+                                      "label": dev.state_label or dev.hostname}
+        set_phase(dev_key(dev), "QUEUE", "queued")
         new_record(dev, location)
 
     results: List[Tuple[Any, ...]] = []
@@ -4776,8 +4815,8 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
             _collect_install_futures(ifut, results, location)
             if _abort_gate(results, location):
                 for dev in large:
-                    update_record(dev.hostname, status="SKIPPED", error="abort gate tripped")
-                    set_phase(dev.hostname, "SKIPPED", "abort gate")
+                    update_record(dev_key(dev), status="SKIPPED", error="abort gate tripped")
+                    set_phase(dev_key(dev), "SKIPPED", "abort gate")
                     results.append((False, dev, "abort gate tripped", 0.0, {}))
                 return True
             _run_transfer_phase(large, ctx, LARGE_MODEL_PARALLEL, ifut, results, install_pool)
@@ -4813,7 +4852,7 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
                and attempt < max(1, MAX_RETRIES) + 1):
             retry_devs = [dev for dev in targets
                           if dev.hostname not in skip
-                          and retryable_failure(dev.hostname)]
+                          and retryable_failure(dev_key(dev))]
             if not retry_devs:
                 break
             attempt += 1
@@ -4822,7 +4861,7 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
             retry_hosts = {dev.hostname for dev in retry_devs}
             results = [r for r in results if r[1].hostname not in retry_hosts]
             for dev in retry_devs:
-                update_record(dev.hostname, status="RETRY", stage="QUEUE", error="")
+                update_record(dev_key(dev), status="RETRY", stage="QUEUE", error="")
             SHUTDOWN_REQ.wait(RETRY_DELAY_SEC)
             if SHUTDOWN_REQ.is_set():
                 break
@@ -4839,17 +4878,17 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
                 pending = list(TEMP_CHANGES.get(dev_key(dev), {}).get("changes", []))
             if not pending:
                 continue
-            set_phase(dev.hostname, "VERIFY", "reverting temp config")
+            set_phase(dev_key(dev), "VERIFY", "reverting temp config")
             ok_count, fail_count, clean = revert_temp_config_with_retry(
                 dev_key(dev), dev.ip, ctx.user, ctx.pw, ctx.enable_pw)
-            revert_report[dev.hostname] = {"ok": clean, "message": "reverted %d item(s)" % ok_count,
+            revert_report[dev_key(dev)] = {"ok": clean, "message": "reverted %d item(s)" % ok_count,
                                            "types": sorted({c.get("type", "?") for c in pending})}
             # Leave the live view on the real outcome, not on the revert step,
             # otherwise a finished device stays displayed as VERIFY.
             with RUN_RECORDS_LOCK:
                 rec_status = (RUN_RECORDS.get(dev_key(dev)) or {}).get("status", "")
             if rec_status in ("DONE", "FAILED", "SKIPPED"):
-                set_phase(dev.hostname, rec_status,
+                set_phase(dev_key(dev), rec_status,
                           "reverted" if clean else "temp config not fully reverted")
         if VERIFY_NO_TEMP_CHANGES:
             verify_report = verify_no_temp_changes(devices, ctx.user, ctx.pw, location)
@@ -5013,7 +5052,7 @@ def prescan_models(devices: List[Device], ctx: RunCtx) -> Dict[str, Dict[str, An
                 except Exception as exc:
                     info = {"hostname": dev.hostname, "ip": dev.ip, "model": "",
                             "version": "", "error": str(exc)}
-                out[dev.hostname] = info
+                out[dev_key(dev)] = info
                 dev.model_hint = info.get("model", "") or ""
                 dev.start_version = info.get("version", "") or ""
                 fw_hint, target_hint = pick_firmware(dev.model_hint)
@@ -5037,7 +5076,7 @@ def run_check(devices: List[Device], ctx: RunCtx) -> int:
     info = prescan_models(devices, ctx)
     bad = 0
     for dev in devices:
-        row = info.get(dev.hostname, {})
+        row = info.get(dev_key(dev), {})
         fw, target = pick_firmware(row.get("model", ""))
         on_target = versions_match(row.get("version", ""), target)
         mark = "OK  " if on_target else "UPGD"
@@ -5053,7 +5092,7 @@ def run_check(devices: List[Device], ctx: RunCtx) -> int:
     for location, devs in by_location.items():
         rows = []
         for dev in devs:
-            row = info.get(dev.hostname, {})
+            row = info.get(dev_key(dev), {})
             fw, target = pick_firmware(row.get("model", ""))
             rec = {k: "" for k in RECORD_FIELDS}
             rec.update({"hostname": dev.hostname, "ip": dev.ip,
@@ -6015,6 +6054,26 @@ def run_validation(verbose: bool = True) -> int:
                 {"local_port": "Gi1/0/2", "remote": "SW2"}]
         return len(merge_neighbours(("lldp", lldp), ("cdp", []))) == 2
 
+    def t_state_keys_unique() -> bool:
+        a = Device(hostname="Switch", ip="10.0.0.1")
+        b = Device(hostname="Switch", ip="10.0.0.2")
+        c = Device(hostname="Core", ip="10.0.0.3")
+        assign_state_keys([a, b, c])
+        return (a.state_key != b.state_key and dev_key(a).endswith("10.0.0.1")
+                and c.state_key == "" and c.state_label == "Core"
+                and "·" in b.state_label)
+
+    def t_drift_ignores_headers() -> bool:
+        pre = "hostname SW\n!\nCurrent configuration : 10 bytes\ninterface Gi1/0/1\n"
+        post = "hostname SW\n!\nCurrent configuration : 12 bytes\ninterface Gi1/0/1\n"
+        return config_diff(pre, post) == []
+
+    def t_tftp_error_line() -> bool:
+        return "for candidate in reversed" in inspect.getsource(_tftp_copy)
+
+    add("state keys per duplicate", t_state_keys_unique)
+    add("drift ignores config headers", t_drift_ignores_headers)
+    add("tftp reports the error line", t_tftp_error_line)
     add("port names normalise", t_port_names_normalise)
     add("cdp+lldp merge once", t_merge_prefers_both)
     add("cdp+lldp parallel links", t_merge_keeps_distinct_ports)

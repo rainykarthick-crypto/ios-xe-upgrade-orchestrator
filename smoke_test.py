@@ -702,15 +702,30 @@ def check_run_tftp() -> str:
 
 
 def check_summary() -> str:
+    # live state resets at the start of every run, so give this check its own
+    orch.transfer_firmware = fake_transfer_scp
+    code, start = jpost("/api/run", {"locations": ["Smoke", "Smoke2"], "method": "scp",
+                                     "dry_run": False, "verify_hash": True})
+    if code != 200:
+        return start.get("error", "run failed to start")
+    if not wait_run():
+        return "summary run did not finish"
     d = jget("/api/summary")
     s = jget("/api/state")
-    rows = {r["hostname"]: r for r in s["rows"]}
-    if rows.get("SMOKE-SW1", {}).get("phase") != "DONE":
-        return "SW1 phase %s" % rows.get("SMOKE-SW1", {}).get("phase")
-    if rows.get("SMOKE-SW2", {}).get("phase") != "DONE":
-        return "SW2 phase %s" % rows.get("SMOKE-SW2", {}).get("phase")
+    rows = {r["key"]: r for r in s["rows"]}
+    for host in ("SMOKE-SW1", "SMOKE-SW2"):
+        row = rows.get(host)
+        if not row:
+            return "%s missing from live rows" % host
+        if row.get("phase") != "DONE":
+            return "%s phase %s" % (host, row.get("phase"))
+        if not row.get("ip") or not row.get("label"):
+            return "%s row incomplete" % host
     if d.get("records_done", 0) < 2:
         return "records_done %s" % d.get("records_done")
+    stale = [key for key in rows if key.startswith("Switch_192.0.2.8")]
+    if stale:
+        return "stale rows from a previous run: %s" % sorted(stale)
     return True
 
 
@@ -1206,10 +1221,18 @@ def check_duplicate_hostnames() -> str:
     if not wait_run():
         return "duplicate-name run did not finish"
     state = jget("/api/state")
-    hosts = {row["hostname"] for row in state.get("rows", [])}
+    rows = state.get("rows", [])
+    keys = {row.get("key") for row in rows}
     expected = {"Switch_192.0.2.81", "Switch_192.0.2.82"}
-    if not expected.issubset(hosts):
-        return "state keys %s" % sorted(h for h in hosts if h.startswith("Switch"))
+    if not expected.issubset(keys):
+        return "state keys %s" % sorted(k for k in keys if k and k.startswith("Switch"))
+    labels = {row.get("label") for row in rows}
+    if not {"Switch · 81", "Switch · 82"}.issubset(labels):
+        return "state labels %s" % sorted(l for l in labels if l)
+    if any(not row.get("ip") for row in rows):
+        return "state rows missing ip"
+    if len(rows) != 2:
+        return "%d live row(s) for two devices" % len(rows)
     records = [r for r in state.get("records", []) if r["hostname"] in expected]
     if len(records) != 2:
         return "%d record(s) for two devices" % len(records)

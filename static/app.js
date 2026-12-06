@@ -27,6 +27,8 @@ const state = {
   counters: { busy: 0, pull: 0, scp: 0 },
   pendingDevice: null,   // set by the Fleet "Upgrade" button
   pendingWave: null,     // set by the map plan "Select" button
+  consoleKey: null,      // live console follows this device
+  liveRows: [],          // last /api/state rows, for re-render on pick
   pickedDevices: new Map(),  // key -> {hostname, ip, location}; survives re-render
   fleetTimer: null,
 };
@@ -529,34 +531,62 @@ async function refreshUpgrade() {
 }
 
 function renderDevices(rows) {
+  state.liveRows = rows;
   const grid = $("#device-grid");
+  const pick = $("#console-pick");
   if (!rows.length) {
     grid.innerHTML = '<div class="empty">No devices in a run yet.</div>';
+    if (pick) pick.innerHTML = "";
     $("#device-console").textContent = "waiting for devices…";
     return;
   }
+
+  const idle = ["DONE", "FAILED", "SKIPPED", "QUEUE"];
+  if (!state.consoleKey || !rows.some(r => r.key === state.consoleKey)) {
+    const busy = rows.find(r => !idle.includes((r.phase || "").toUpperCase()));
+    state.consoleKey = (busy || rows[rows.length - 1]).key;
+  }
+
   grid.innerHTML = rows.map(r => {
     const phase = (r.phase || "QUEUE").toUpperCase();
     const cls = phase === "DONE" ? "done" : phase === "FAILED" ? "failed"
-      : (phase === "QUEUE" ? "" : "running");
-    const pcls = phase === "DONE" ? "phase-done" : phase === "FAILED" ? "phase-failed" : "phase-active";
+      : (phase === "QUEUE" || phase === "SKIPPED" ? "" : "running");
+    const pcls = phase === "DONE" ? "phase-done" : phase === "FAILED" ? "phase-failed"
+      : (phase === "QUEUE" ? "" : "phase-active");
     const pct = r.pct != null ? Math.max(0, Math.min(100, r.pct))
       : (phase === "DONE" ? 100 : 0);
-    return `<div class="device-card ${cls}" data-host="${esc(r.hostname)}">
-      <div class="device-top"><span class="device-host">${esc(r.hostname)}</span>
-        <span class="phase ${pcls}">${esc(phase)}</span></div>
-      <div class="device-detail" title="${esc(r.detail)}">${esc(r.detail || "")}</div>
-      <div class="device-bar"><i style="width:${pct}%"></i></div>
-    </div>`;
+    const label = r.label || r.hostname;
+    const ip = r.ip && r.ip !== label ? r.ip : "";
+    const ver = r.start_version && r.target_version
+      ? r.start_version + " → " + r.target_version : "";
+    const meta = [ip, ver].filter(Boolean).join(" · ");
+    return `<div class="device-card ${cls}${r.key === state.consoleKey ? " picked" : ""}" ` +
+      `data-key="${esc(r.key)}" tabindex="0" role="button">` +
+      `<div class="device-top"><span class="device-host" title="${esc(label)}">${esc(label)}</span>` +
+      `<span class="phase ${pcls}">${esc(phase)}</span></div>` +
+      `<div class="device-detail" title="${esc(r.detail)}">${esc(r.detail || "")}</div>` +
+      `<div class="device-meta"><span class="mono" title="${esc(meta)}">${esc(meta || "—")}</span>` +
+      `<span>${clockText(r.elapsed || 0)}</span></div>` +
+      `<div class="device-bar"><i style="width:${pct}%"></i></div></div>`;
   }).join("");
 
-  const lines = [];
-  rows.forEach(r => {
-    (r.log || []).forEach(line => lines.push(r.hostname.padEnd(28) + " | " + line));
-  });
+  if (pick) {
+    pick.innerHTML = rows.map(r =>
+      `<button class="chip${r.key === state.consoleKey ? " active" : ""}" ` +
+      `data-key="${esc(r.key)}">${esc(r.label || r.hostname)}</button>`).join("");
+  }
+
+  const row = rows.find(r => r.key === state.consoleKey);
   const box = $("#device-console");
-  box.textContent = lines.length ? lines.slice(-40).join("\n") : "waiting for output…";
+  const lines = (row && row.log) || [];
+  box.textContent = lines.length ? lines.join("\n")
+    : (row ? "waiting for output from " + (row.label || row.hostname) + "…" : "no device selected");
   box.scrollTop = box.scrollHeight;
+}
+
+function pickConsole(key) {
+  state.consoleKey = key;
+  renderDevices(state.liveRows || []);
 }
 
 async function startRun() {
@@ -584,6 +614,7 @@ async function startRun() {
       ticket: $("#run-ticket").value.trim(),
     }});
     toast("Run " + d.run_id + " started (" + d.devices + " devices)", "ok");
+    state.consoleKey = null;
     refreshUpgrade();
   } catch (err) {
     toast("Cannot start: " + err.message, "bad");
@@ -2053,8 +2084,20 @@ function wire() {
   $("#rollout-location").addEventListener("change", loadRolloutPlan);
 
   $("#device-grid").addEventListener("click", ev => {
-    const card = ev.target.closest(".device-card[data-host]");
-    if (card) showDeviceLog(card.dataset.host);
+    const card = ev.target.closest(".device-card[data-key]");
+    if (card) pickConsole(card.dataset.key);
+  });
+  $("#device-grid").addEventListener("keydown", ev => {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    const card = ev.target.closest(".device-card[data-key]");
+    if (card) { ev.preventDefault(); pickConsole(card.dataset.key); }
+  });
+  $("#console-pick").addEventListener("click", ev => {
+    const chip = ev.target.closest(".chip[data-key]");
+    if (chip) pickConsole(chip.dataset.key);
+  });
+  $("#console-full").addEventListener("click", () => {
+    if (state.consoleKey) showDeviceLog(state.consoleKey);
   });
 
   $("#cm-save").addEventListener("click", saveChangeSettings);

@@ -407,15 +407,22 @@ def state_rows() -> List[Dict[str, Any]]:
     with STATE_LOCK:
         items = list(orch.DEV_STATE.items())
     for host, st in items:
+        info = orch.DEV_INFO.get(host, {})
+        rec = orch.RUN_RECORDS.get(host) or {}
         rows.append({
-            "hostname": host,
+            "key": host,
+            "hostname": info.get("hostname") or host,
+            "label": info.get("label") or info.get("hostname") or host,
+            "ip": info.get("ip", ""),
+            "start_version": rec.get("start_version", ""),
+            "target_version": rec.get("target_version", ""),
             "phase": st.get("phase", "QUEUE"),
             "detail": st.get("detail", "") or "",
             "pct": st.get("pct"),
             "elapsed": int(now - st.get("start", now)),
-            "log": list(st.get("log") or [])[-4:],
+            "log": list(st.get("log") or [])[-60:],
         })
-    rows.sort(key=lambda r: r["hostname"])
+    rows.sort(key=lambda r: r["label"])
     return rows
 
 
@@ -484,6 +491,10 @@ def start_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     notify("run_started", {"status": "started", "devices": len(devices),
                            "method": method, "dry_run": orch.DRY_RUN,
                            "ticket": ticket, "locations": run_locations})
+
+    with orch.RUN_RECORDS_LOCK:
+        orch.RUN_RECORDS.clear()
+    orch.register_devices(devices)
 
     ctx = orch.RunCtx(user=user, pw=pw, enable_pw=enable, location="")
     thread = threading.Thread(target=_run_thread, args=(devices, ctx), daemon=True)
