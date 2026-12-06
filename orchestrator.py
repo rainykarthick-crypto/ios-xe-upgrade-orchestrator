@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.8.1"
+VERSION = "1.8.2"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -1419,18 +1419,27 @@ def _wait_ping(ip: str, expect_up: bool, timeout: int, poll: int, host: str = ""
     return False
 
 
-def _fetch_reference_utc() -> Optional[datetime]:
-    """UDP NTP query, with server fallback.
+_NTP_REF: Dict[str, Any] = {"at": 0.0, "value": None, "offline_until": 0.0}
 
-    Every socket is closed in a ``finally`` block so a failed time source can
-    never leak a descriptor, and a working source is returned as soon as one
-    answers.
+
+def _fetch_reference_utc() -> Optional[datetime]:
+    """UDP NTP query, cached once per run.
+
+    Without the cache a site with no internet path pays four 3-second
+    timeouts on every device's clock check.  A failed lookup is remembered
+    for 15 minutes so the rest of the run skips NTP entirely.
     """
+    now = time.time()
+    cached = _NTP_REF.get("value")
+    if cached is not None and now - float(_NTP_REF.get("at") or 0) < 300:
+        return cached
+    if now < float(_NTP_REF.get("offline_until") or 0):
+        return None
     for server in NTP_SERVERS:
         s = None
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(3.0)
+            s.settimeout(1.5)
             packet = b"\x1b" + 47 * b"\0"
             s.sendto(packet, (server, 123))
             data, _ = s.recvfrom(1024)
@@ -1441,7 +1450,9 @@ def _fetch_reference_utc() -> Optional[datetime]:
             epoch = seconds - 2208988800
             if epoch <= 0:
                 continue
-            return datetime.fromtimestamp(epoch + (frac / 2.0 ** 32), tz=timezone.utc)
+            value = datetime.fromtimestamp(epoch + (frac / 2.0 ** 32), tz=timezone.utc)
+            _NTP_REF.update({"at": now, "value": value, "offline_until": 0.0})
+            return value
         except Exception:
             continue
         finally:
@@ -1450,6 +1461,7 @@ def _fetch_reference_utc() -> Optional[datetime]:
                     s.close()
             except Exception:
                 pass
+    _NTP_REF.update({"at": now, "value": None, "offline_until": now + 900})
     return None
 
 
@@ -5341,8 +5353,12 @@ def parse_inventory_line(line: str) -> Optional[Tuple[str, str]]:
 
 
 def load_location_devices(location: str) -> List[Device]:
-    path = LOCATIONS_DIR / ("%s.txt" % location)
     devices: List[Device] = []
+    if (not location or "/" in location or "\\" in location
+            or ".." in location):
+        log_master("WARN", "invalid location name refused: %r" % (location,))
+        return devices
+    path = LOCATIONS_DIR / ("%s.txt" % location)
     if not path.exists():
         log_master("WARN", "inventory file missing: %s" % path)
         _safe_print("  ! inventory file missing: %s" % path)

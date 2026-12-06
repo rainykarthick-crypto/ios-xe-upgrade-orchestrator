@@ -1431,6 +1431,43 @@ def check_security() -> str:
         return "missing X-Content-Type-Options"
     if "deny" not in headers.get("x-frame-options", "").lower():
         return "missing X-Frame-Options"
+
+    # DNS rebinding: a foreign Host must be refused even when Origin matches
+    req = urllib.request.Request(
+        BASE_URL + "/api/ftp/stop", data=b"{}", method="POST",
+        headers={"Content-Type": "application/json", "Host": "evil.example",
+                 "Origin": "http://evil.example"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return "rebinding Host accepted (HTTP %s)" % resp.status
+    except urllib.error.HTTPError as exc:
+        if exc.code != 403:
+            return "foreign Host -> HTTP %s, expected 403" % exc.code
+
+    # a backup path may not leave the backups directory
+    evil = TMP / "backups_evil"
+    evil.mkdir(exist_ok=True)
+    (evil / "canary.cfg").write_text("hostname CANARY\n", encoding="utf-8")
+    req = urllib.request.Request(
+        BASE_URL + "/api/backups/file?name=../backups_evil/canary.cfg")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if b"CANARY" in resp.read():
+                return "backup path traversal read a file outside backups"
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (400, 404):
+            return "backup traversal -> HTTP %s" % exc.code
+
+    # a location name may not leave the locations directory
+    (TMP / "secret.txt").write_text("CANARY=10.9.9.9\n", encoding="utf-8")
+    req = urllib.request.Request(BASE_URL + "/api/locations/..%2Fsecret")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if b"10.9.9.9" in resp.read():
+                return "location path traversal read a file outside locations"
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (400, 404):
+            return "location traversal -> HTTP %s" % exc.code
     return True
 
 

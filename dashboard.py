@@ -17,9 +17,11 @@ import difflib
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import mimetypes
 import os
+import socket
 import re
 import secrets
 import ssl
@@ -247,6 +249,7 @@ def firmware_files() -> Dict[str, int]:
 
 
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
+MAX_JSON_BYTES = 8 * 1024 * 1024
 
 
 def human_bytes(n: int) -> str:
@@ -650,7 +653,11 @@ def backup_text(name: str) -> str:
     if not rel:
         raise ApiError(404, "backup not found")
     target = (root / rel).resolve()
-    if not str(target).startswith(str(root)) or not target.is_file():
+    try:
+        target.relative_to(root)
+    except ValueError:
+        raise ApiError(404, "backup not found")
+    if not target.is_file():
         raise ApiError(404, "backup not found")
     return target.read_text(encoding="utf-8", errors="replace")
 
@@ -1648,9 +1655,19 @@ def flash_clean(payload: Dict[str, Any]) -> Dict[str, Any]:
             "refused": refused}
 
 
+def safe_location_name(name: Any) -> str:
+    """A location file name may not escape the locations directory."""
+    value = str(name or "").strip()
+    if (not value or len(value) > 80 or value.startswith(".")
+            or "/" in value or "\\" in value or ".." in value
+            or not re.match(r"^[A-Za-z0-9][A-Za-z0-9 _.&()+_-]*$", value)):
+        raise ApiError(400, "invalid location name")
+    return value
+
+
 def add_device_to_location(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Append one switch to an existing location file (a .bak is kept)."""
-    location = str(payload.get("location") or "").strip()
+    location = safe_location_name(payload.get("location"))
     host = str(payload.get("hostname") or "").strip()
     ip = str(payload.get("ip") or "").strip()
     if not location or not host or not ip:
@@ -1940,12 +1957,17 @@ class Handler(BaseHTTPRequestHandler):
         With HTTP/1.1 keep-alive, a POST whose body is never read leaves the
         bytes in the socket and the next request on that connection is parsed
         as garbage (the browser then sees a 501).  Every POST consumes here,
-        even the endpoints that ignore their payload.
+        even the endpoints that ignore their payload.  JSON bodies are capped
+        so a forged Content-Length cannot exhaust memory.
         """
         cached = getattr(self, "_raw_body", None)
         if cached is not None:
             return cached
         length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_JSON_BYTES:
+            self.close_connection = True
+            self._raw_body = b""
+            raise ApiError(413, "request body too large")
         self._raw_body = self.rfile.read(length) if length > 0 else b""
         return self._raw_body
 
@@ -1971,6 +1993,36 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": "%s: %s" % (type(exc).__name__, exc)})
 
     # -- routes ----------------------------------------------------------
+    def _host_allowed(self) -> bool:
+        """Reject a Host header that is not this machine.
+
+        Stops DNS rebinding: a page on evil.example that rebounds to
+        127.0.0.1 still carries `Host: evil.example`, which never matches
+        localhost, an IP literal or the computer's own name.
+        """
+        raw = (self.headers.get("Host") or "").strip()
+        if not raw:
+            return True
+        name = raw
+        if name.startswith("["):
+            end = name.find("]")
+            name = name[1:end] if end > 0 else name
+        else:
+            name = name.split(":", 1)[0]
+        name = name.strip().lower().rstrip(".")
+        if name in ("localhost", "127.0.0.1", "::1"):
+            return True
+        try:
+            ipaddress.ip_address(name)
+            return True
+        except ValueError:
+            pass
+        allowed = {socket.gethostname().lower(), socket.getfqdn().lower()}
+        bind = str(getattr(self.server, "server_address", ("",))[0] or "").lower()
+        if bind and bind not in ("0.0.0.0", "::", ""):
+            allowed.add(bind)
+        return name in {item for item in allowed if item}
+
     def _authorized(self) -> bool:
         token = SETTINGS.get("auth_token") or ""
         if not token:
@@ -1983,6 +2035,9 @@ class Handler(BaseHTTPRequestHandler):
         return hmac.compare_digest(str(supplied), token)
 
     def _deny(self) -> bool:
+        if self.path.startswith("/api/") and not self._host_allowed():
+            self._send_json(403, {"error": "unexpected Host header"})
+            return True
         if self._authorized():
             return False
         self._send_json(401, {"error": "auth token required"})
@@ -2101,7 +2156,7 @@ class Handler(BaseHTTPRequestHandler):
                                   "dir": str(base_path() / "locations")})
             return
         if path.startswith("/api/locations/"):
-            name = unquote(path[len("/api/locations/"):])
+            name = safe_location_name(unquote(path[len("/api/locations/"):]))
             devices = orch.load_location_devices(name)
             self._send_json(200, {
                 "name": name,
@@ -2358,6 +2413,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     apply_base()
     orch.load_model_catalogue()
 
+    if (args.host not in ("127.0.0.1", "localhost", "::1")
+            and not SETTINGS.get("auth_token")):
+        print("  refusing to bind %s without --token" % args.host)
+        print("  re-run with --token <long-random-string>, or use 127.0.0.1")
+        return 2
+
     server = build_server(args.host, args.port)
     scheme = "http"
     if args.tls_cert and args.tls_key:
@@ -2370,8 +2431,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     print("  IOS-XE Upgrade Orchestrator")
     print("  base dir : %s" % base_path())
     print("  listening: %s" % url)
-    if args.host not in ("127.0.0.1", "localhost") and not SETTINGS.get("auth_token"):
-        print("  ! bound beyond loopback with no --token: anyone on the LAN can drive the fleet")
     print("  press Ctrl+C to stop")
     add_event("INFO", "console started on %s" % url)
     try:
