@@ -585,6 +585,15 @@ function renderDevices(rows) {
     const ver = r.start_version && r.target_version
       ? r.start_version + " → " + r.target_version : "";
     const meta = [ip, ver].filter(Boolean).join(" · ");
+    const canRetry = phase === "FAILED";
+    const canCancel = ["PRE-CHECK", "TRANSFER", "MD5", "INSTALL", "REBOOT", "VERIFY"]
+      .includes(phase);
+    const actions = (canRetry
+      ? `<div class="device-actions"><button class="card-btn" data-act="retry" ` +
+        `data-key="${esc(r.key)}">Retry</button></div>` : "") +
+      (canCancel
+      ? `<div class="device-actions"><button class="card-btn" data-act="cancel" ` +
+        `data-key="${esc(r.key)}">Cancel</button></div>` : "");
     const diag = r.diagnosis || {};
     const detail = diag.cause ? diag.cause : (r.detail || "");
     const detailTitle = [r.error || r.detail, diag.action]
@@ -595,7 +604,7 @@ function renderDevices(rows) {
       `<span class="phase ${pcls}">${esc(phase)}</span></div>` +
       `<div class="device-detail" title="${esc(detailTitle)}">${esc(detail)}</div>` +
       `<div class="device-meta"><span class="mono" title="${esc(meta)}">${esc(meta || "—")}</span>` +
-      `<span>${clockText(r.elapsed || 0)}</span></div>` +
+      `<span>${clockText(r.elapsed || 0)}</span></div>` + actions +
       `<div class="device-bar"><i style="width:${pct}%"></i></div></div>`;
   }).join("");
 
@@ -863,6 +872,7 @@ async function loadSettings() {
     $("#set-method").value = s.method || "scp";
     $("#set-port").value = s.tftp_port || 69;
     $("#set-hash").checked = !!s.verify_hash;
+    $("#set-one-shot").checked = s.one_shot !== false;
 
     $("#set-approval").checked = !!s.require_approval;
     $("#set-approval-pass").value = "";
@@ -916,6 +926,7 @@ async function saveSettings() {
     install_workers: Number($("#set-workers").value) || 10,
     large_slots: Number($("#set-large").value) || 3,
     staged_rollout: $("#set-staged").checked,
+    one_shot: $("#set-one-shot").checked,
   };
   const ftpPass = $("#set-ftp-pass").value;
   if (ftpPass) body.ftp_password = ftpPass;
@@ -955,6 +966,29 @@ async function askApproval() {
   }
   const value = window.prompt("Approval password for this run:");
   return value === null ? null : value;
+}
+
+async function deviceRetry(key) {
+  const row = (state.liveRows || []).find(r => r.key === key);
+  if (!row) return;
+  const device = { hostname: row.hostname || row.label, ip: row.ip,
+                   location: row.location || "" };
+  const approval = await askApproval();
+  if (approval === null) { toast("Retry cancelled: approval required", "warn"); return; }
+  try {
+    await api("/api/device/retry",
+              { body: approval ? { device, approval } : { device } });
+    toast(`Retry started for ${row.label || key}`, "ok");
+    refreshUpgrade();
+  } catch (err) { toast("Retry: " + err.message, "bad"); }
+}
+
+async function deviceCancel(key) {
+  try {
+    await api("/api/device/cancel", { body: { key } });
+    toast("Cancel requested — the device stops at its next step", "warn");
+    refreshUpgrade();
+  } catch (err) { toast("Cancel: " + err.message, "bad"); }
 }
 
 async function resumeRun() {
@@ -2417,6 +2451,13 @@ function wire() {
   $("#rollout-location").addEventListener("change", loadRolloutPlan);
 
   $("#device-grid").addEventListener("click", ev => {
+    const action = ev.target.closest("[data-act]");
+    if (action) {
+      ev.stopPropagation();
+      if (action.dataset.act === "retry") deviceRetry(action.dataset.key);
+      if (action.dataset.act === "cancel") deviceCancel(action.dataset.key);
+      return;
+    }
     const card = ev.target.closest(".device-card[data-key]");
     if (card) pickConsole(card.dataset.key);
   });

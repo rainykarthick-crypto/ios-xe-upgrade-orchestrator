@@ -552,6 +552,7 @@ def check_settings() -> str:
     code, data = jpost("/api/settings", {
         "base": str(TMP), "method": "tftp", "tftp_port": 6971,
         "verify_hash": True, "user": "smoke", "password": "smoke",
+        "one_shot": False,
     })
     if code != 200:
         return "settings save failed: %s" % data.get("error")
@@ -917,6 +918,22 @@ def check_site_audit() -> str:
     return True
 
 
+def check_device_controls() -> str:
+    code, d = jpost("/api/device/retry", {})
+    if code != 400:
+        return "retry without a device returned %s" % code
+    code, d = jpost("/api/device/cancel", {})
+    if code != 400:
+        return "cancel without a key returned %s" % code
+    code, d = jpost("/api/device/cancel", {"key": "Switch_192.0.2.31"})
+    if code != 409:
+        return "cancel with no active run returned %s" % code
+    s = jget("/api/settings")
+    if "one_shot" not in s:
+        return "one_shot setting missing"
+    return True
+
+
 def check_logs() -> str:
     d = jget("/api/logs?since=0")
     if not d.get("events"):
@@ -1167,7 +1184,8 @@ def check_auth_token() -> str:
 
 def check_agent_settings() -> str:
     code, d = jpost("/api/settings", {"transfer_slots": 4, "install_workers": 8,
-                                      "large_slots": 2, "staged_rollout": True})
+                                      "large_slots": 2, "staged_rollout": True,
+                                      "one_shot": False})
     if code != 200:
         return d.get("error", "save failed")
     saved = jget("/api/settings")
@@ -1709,6 +1727,7 @@ check("resume unfinished devices", check_resume)
 check("excel report workbook", check_excel_report)
 check("site kit export", check_kit_export)
 check("site audit and diagnostics", check_site_audit)
+check("device retry and cancel guards", check_device_controls)
 check("config backup diff and restore", check_config_tools)
 check("activity log stream", check_logs)
 check("API token enforcement", check_auth_token)

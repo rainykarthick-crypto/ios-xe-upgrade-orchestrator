@@ -614,3 +614,11 @@ select option { background: var(--panel); color: var(--text); }
   .sidebar-foot { display: none; }
   main { padding: 16px; }
 }
+
+.device-actions { display: flex; gap: 6px; margin-top: 6px; }
+.card-btn {
+  border: 1px solid #33445f; background: #101a2b; color: #cfd9ee;
+  font: inherit; font-size: 11px; padding: 2px 8px; border-radius: 5px;
+  cursor: pointer;
+}
+.card-btn:hover { border-color: var(--accent); color: #fff; }

@@ -115,6 +115,7 @@ SETTINGS = {
     "large_slots": 3,
     "reboot_slots": 0,
     "staged_rollout": True,
+    "one_shot": True,
     "require_approval": False,
     "window_enabled": False,
     "window_stop": "05:00",
@@ -582,6 +583,47 @@ def _diagnose_records(records: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any
     return rows, counts
 
 
+def cancel_device(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Stop one device at its next command boundary."""
+    key = str(payload.get("key") or "").strip()
+    if not key:
+        raise ApiError(400, "device key is required")
+    with STATE_LOCK:
+        if not RUN.get("active"):
+            raise ApiError(409, "no run is active")
+    orch.request_cancel(key)
+    orch.update_record(key, status="FAILED", error="cancelled by operator")
+    with STATE_LOCK:
+        state = orch.DEV_STATE.get(key)
+        if isinstance(state, dict):
+            state["detail"] = "cancel requested"
+    add_event("WARN", "cancel requested for %s" % key)
+    return {"ok": True, "key": key}
+
+
+def retry_device(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Run the full upgrade again for one device after a failure."""
+    with STATE_LOCK:
+        if RUN.get("active"):
+            raise ApiError(409, "a run is in progress; stop it before retrying one device")
+    device = payload.get("device") or {}
+    hostname = str(device.get("hostname") or "").strip()
+    ip = str(device.get("ip") or "").strip()
+    if not hostname or not ip:
+        raise ApiError(400, "hostname and ip are required")
+    body: Dict[str, Any] = {
+        "devices": [{"hostname": hostname, "ip": ip,
+                     "location": str(device.get("location") or "adhoc").strip() or "adhoc"}],
+        "locations": [],
+    }
+    if payload.get("approval"):
+        body["approval"] = str(payload["approval"])
+    if payload.get("method"):
+        body["method"] = str(payload["method"])
+    add_event("INFO", "retry queued for %s" % hostname)
+    return start_run(body)
+
+
 def diagnostics_rows() -> Dict[str, Any]:
     """Every failed or skipped device with a cause and a next step."""
     with orch.RUN_RECORDS_LOCK:
@@ -608,6 +650,7 @@ def state_rows() -> List[Dict[str, Any]]:
             "ip": info.get("ip", ""),
             "start_version": rec.get("start_version", ""),
             "target_version": rec.get("target_version", ""),
+            "location": rec.get("location", ""),
             "phase": st.get("phase", "QUEUE"),
             "detail": st.get("detail", "") or "",
             "error": rec.get("error", "") or "",
@@ -1975,6 +2018,7 @@ def apply_run_settings(locations: List[str]) -> None:
     orch.MAX_CONCURRENT_REBOOTS = max(0, int(SETTINGS.get("reboot_slots", 0)))
     orch.LARGE_SEM = threading.BoundedSemaphore(orch.LARGE_MODEL_PARALLEL)
     orch.STAGED_ROLLOUT = bool(SETTINGS.get("staged_rollout", True))
+    orch.ONE_SHOT_ENABLED = bool(SETTINGS.get("one_shot", True))
     plans = read_rollout()
     overrides: Dict[str, int] = {}
     for location in locations:
@@ -2808,6 +2852,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/audit":
             self._send_json(200, site_audit(self._body()))
             return
+        if path == "/api/device/cancel":
+            self._send_json(200, cancel_device(self._body()))
+            return
+        if path == "/api/device/retry":
+            self._send_json(200, retry_device(self._body()))
+            return
         if path == "/api/audit/excel":
             self._send_json(200, audit_excel())
             return
@@ -2895,6 +2945,8 @@ class Handler(BaseHTTPRequestHandler):
                             pass
                 if "staged_rollout" in body:
                     SETTINGS["staged_rollout"] = bool(body["staged_rollout"])
+                if "one_shot" in body:
+                    SETTINGS["one_shot"] = bool(body["one_shot"])
                 if "auth_token" in body:
                     SETTINGS["auth_token"] = str(body.get("auth_token") or "")
                 if "user" in body:

@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.10.2"
+VERSION = "1.11.0"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -806,6 +806,57 @@ _ACTIVATE_REJECT_RE = re.compile(
     re.I,
 )
 _INVALID_PACKAGE_RE = re.compile(r"(not valid file|cannot be handled)", re.I)
+
+ONE_SHOT_ENABLED = True
+ONE_SHOT_DEADLINE_SEC = 3600
+
+DEV_CANCEL: set = set()
+DEV_CANCEL_LOCK = threading.Lock()
+
+
+def request_cancel(host: str) -> None:
+    with DEV_CANCEL_LOCK:
+        DEV_CANCEL.add(host)
+
+
+def cancel_requested(host: str) -> bool:
+    with DEV_CANCEL_LOCK:
+        return host in DEV_CANCEL
+
+
+def build_one_shot_cmds(fw_file: str) -> List[str]:
+    base = "install add file flash:%s activate commit" % fw_file
+    return [base + " prompt-level none", base]
+
+
+def one_shot_supported(syntax: Dict[str, Any]) -> bool:
+    return _ver_tuple((syntax or {}).get("version_str") or "") >= (17, 6, 0)
+
+
+def _one_shot_install(conn: Any, host: str, fw_file: str,
+                      syntax: Dict[str, Any]) -> Tuple[str, str]:
+    """Run add+activate+commit as one command.
+
+    Returns ``(mode, message)`` with mode in accepted | reloading | rejected |
+    aborted.  Rejection means the switch does not take the one-shot form and
+    the caller should use the staged commands.
+    """
+    last = ""
+    for cmd in build_one_shot_cmds(fw_file):
+        out, why = _send_long(conn, cmd, ONE_SHOT_DEADLINE_SEC, host)
+        last = _one_line(out, 200)
+        if why == "shutdown":
+            return ("aborted", last or "shutdown requested")
+        if why == "dead":
+            return ("reloading", last or "session dropped")
+        if why == "fastfail" and _ACTIVATE_REJECT_RE.search(out or ""):
+            dev_log(host, "WARN", "one-shot form rejected: %s (%s)" % (cmd, last))
+            continue
+        if why == "fastfail":
+            dev_log(host, "WARN", "one-shot ended early: %s (%s)" % (cmd, last))
+            continue
+        return ("accepted", last or "command completed")
+    return ("rejected", last or "rejected")
 
 
 def _trim1200(text: str) -> str:
@@ -3740,6 +3791,8 @@ def transfer_firmware(dev: Any, user: str, pw: str, fw_file: str,
     for attempt in range(1, max(1, TRANSFER_RETRY_ATTEMPTS) + 1):
         if SHUTDOWN_REQ.is_set():
             return {"ok": False, "error": "shutdown requested"}
+        if cancel_requested(host):
+            return {"ok": False, "error": "cancelled by operator"}
         set_phase(host, "TRANSFER", "attempt %d/%d" % (attempt, TRANSFER_RETRY_ATTEMPTS))
         dev_log(host, "INFO", "transfer attempt %d/%d (%s)"
                 % (attempt, TRANSFER_RETRY_ATTEMPTS, fw_file))
@@ -4276,7 +4329,34 @@ def run_state_machine(conn: Any, host: str, ip: str, user: str, pw: str,
     """
     deadline = time.time() + STATE_MACHINE_DEADLINE
     _save_running_config(conn, host)
+    if ONE_SHOT_ENABLED and not st.get("one_shot_done") and one_shot_supported(syntax):
+        st["one_shot_done"] = True
+        mode, msg = _one_shot_install(conn, host, fw_file, syntax)
+        dev_log(host, "INFO", "one-shot install: %s (%s)" % (mode, msg))
+        if mode == "aborted":
+            return (False, "shutdown requested", conn)
+        if mode == "reloading":
+            _disconnect(conn)
+            return (True, "", None)
+        if mode == "accepted":
+            dropped = False
+            for _ in range(9):
+                time.sleep(10)
+                if not _session_is_alive(conn):
+                    dropped = True
+                    break
+                ver_out = _sh(conn, "show version | include Version", 60, host)
+                if versions_match(parse_running_version(ver_out) or "", target_ver):
+                    return (True, "", conn)
+            if not dropped:
+                dev_log(host, "INFO", "one-shot committed; reloading")
+                _issue_reload(conn, host)
+            _disconnect(conn)
+            return (True, "", None)
     while True:
+        if cancel_requested(host):
+            dev_log(host, "WARN", "cancel requested by the operator")
+            return (False, "cancelled by operator", conn)
         if SHUTDOWN_REQ.is_set():
             return (False, "shutdown requested", conn)
         # Bug B3: the escalation cap is checked at the TOP of the loop, before
@@ -4599,6 +4679,8 @@ def register_devices(devices: List[Any]) -> None:
         DEV_STATE.clear()
         DEV_INFO.clear()
         DEV_ABANDONED.clear()
+        with DEV_CANCEL_LOCK:
+            DEV_CANCEL.clear()
         now = time.time()
         for dev in devices:
             key = dev_key(dev)
@@ -4699,6 +4781,7 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
     host = dev_key(dev)
     started = time.time()
     result: Dict[str, Any] = {"ok": False, "host": host, "ip": dev.ip, "error": "",
+                              "cancelled": False,
                               "conn": None, "fw_file": "", "pre": {}, "pre_config": "",
                               "target": dev.target or TARGET_VERSION, "syntax": {},
                               "md5_ok": False, "dry_run": bool(DRY_RUN),
@@ -4937,6 +5020,9 @@ def install_worker(dev: Device, user: str, pw: str, transfer_result: Dict[str, A
     try:
         if SHUTDOWN_REQ.is_set():
             return (False, dev, "shutdown requested", round(time.time() - started, 1), detail)
+        if cancel_requested(host):
+            update_record(host, status="FAILED", error="cancelled by operator")
+            return (False, dev, "cancelled by operator", round(time.time() - started, 1), detail)
         if not transfer_result or not transfer_result.get("ok"):
             return (False, dev, (transfer_result or {}).get("error", "transfer failed"),
                     round(time.time() - started, 1), detail)
@@ -6911,6 +6997,23 @@ def run_validation(verbose: bool = True) -> int:
         src = inspect.getsource(transfer_worker)
         return ("rollback_image" in src and "is_classic_ios(dev.model)" in src)
 
+    def t_one_shot_commands() -> bool:
+        cmds = build_one_shot_cmds("x.bin")
+        return (cmds[0] == "install add file flash:x.bin activate commit prompt-level none"
+                and cmds[1] == "install add file flash:x.bin activate commit"
+                and one_shot_supported({"version_str": "17.18.04"})
+                and not one_shot_supported({"version_str": "16.12.14"})
+                and not one_shot_supported({"version_str": "17.3.5"}))
+
+    def t_cancel_flag() -> bool:
+        request_cancel("HOST-A")
+        hit = cancel_requested("HOST-A")
+        with DEV_CANCEL_LOCK:
+            DEV_CANCEL.clear()
+        return hit and not cancel_requested("HOST-A")
+
+    add("one-shot install commands", t_one_shot_commands)
+    add("per-device cancel flag", t_cancel_flag)
     add("invalid package recovery", t_invalid_package_recovery)
     add("xe previous release recorded", t_xe_rollback_record)
     add("failure diagnosis rules", t_diagnosis_rules)

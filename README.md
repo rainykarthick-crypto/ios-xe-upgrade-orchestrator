@@ -17,6 +17,9 @@ created next to the executable on first run.
 - Classic IOS bundle upgrades for WS-C2960X and Catalyst C1000 (boot variable,
   reload, verify, automatic rollback to the previous image)
 - Stacked 2960X through `archive download-sw` over TFTP/FTP
+- One-shot install by default on 17.6+: add, activate and commit in a single
+  command (with or without `prompt-level none`), falling back to the staged
+  add/activate/commit when the switch rejects the form; switchable in Settings
 - State-driven install loop, no fixed sleeps; one command per poll
 - MD5 verification, post-reboot version check, config drift detection
 - An image the install CLI refuses ("not valid file") is cleared from the
@@ -85,6 +88,8 @@ created next to the executable on first run.
   remainder can be resumed the next window
 - Resume unfinished: one button restarts every device that is not DONE in the
   newest report
+- Retry or Cancel one device from its own card: retry re-runs the whole
+  upgrade for that switch; cancel stops it at the next command boundary
 - Wave rollback: classic switches go back to the image recorded before their
   upgrade; IOS-XE devices are reported for manual rollback
 - Rollout order: switches farthest from the core first (LLDP/CDP depth from
