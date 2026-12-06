@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.04"
 
@@ -2616,7 +2616,7 @@ def precheck_classic_device(conn: Any, host: str, info: Dict[str, Any]) -> Dict[
     switch_out = _sh(conn, "show switch", 60, host)
     members = parse_stack_members(switch_out)
     info["members"] = max(1, members)
-    if members > 1 and TRANSFER_METHOD not in ("tftp", "ftp"):
+    if members > 1 and TRANSFER_METHOD not in ("tftp", "ftp", "auto"):
         info["error"] = ("stacked WS-C2960X (%d members) requires the TFTP or FTP "
                          "method: archive download-sw distributes %s to every member"
                          % (members, fw))
@@ -2756,7 +2756,7 @@ def _classic_archive_upgrade(conn: Any, dev: Any, host: str, user: str, pw: str,
     except Exception:
         old_image = ""
 
-    if TRANSFER_METHOD == "ftp":
+    if TRANSFER_METHOD in ("ftp", "auto"):
         server, error = ensure_ftp_server()
         url = ftp_url_for(dev, fw_file, server) if server is not None else ""
     else:
@@ -3462,12 +3462,19 @@ def _scp_push(ip: str, user: str, pw: str, local_path: str, remote_name: str,
                 sent += len(chunk)
                 if host and size:
                     pct = sent * 100.0 / size
-                    set_phase(host, "TRANSFER", _progress_bar(pct), pct=pct)
                     now = time.time()
-                    if now - last_log >= 3 and int(pct) != last_pct:
-                        last_log, last_pct = now, int(pct)
-                        dev_live_log(host, "scp: %d%% (%d of %d MB)"
-                                     % (int(pct), sent // 1048576, size // 1048576))
+                    if now - last_log >= 3:
+                        mbps = sent / max(now - started, 0.1) / 1048576.0
+                        set_phase(host, "TRANSFER", "scp %d%% · %.1f MB/s"
+                                  % (int(pct), mbps), pct=pct)
+                        if int(pct) != last_pct:
+                            last_pct = int(pct)
+                            dev_live_log(host, "scp: %d%% · %.1f MB/s (%d of %d MB)"
+                                         % (int(pct), mbps, sent // 1048576,
+                                            size // 1048576))
+                        last_log = now
+                    else:
+                        set_phase(host, "TRANSFER", _progress_bar(pct), pct=pct)
         channel.sendall(b"\x00")
         if channel.recv(1) != b"\x00":
             result["error"] = "SCP transfer not confirmed by the switch"
@@ -4520,11 +4527,18 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
             return result
 
         if need_transfer:
-            pull_method = TRANSFER_METHOD in ("tftp", "ftp")
+            platform = (pre.get("platform") or "").lower()
+            method = TRANSFER_METHOD
+            if method == "auto":
+                # classic IOS has no usable SSH window: FTP moves the image
+                # without crypto on the data path
+                method = "ftp" if platform == "classic" else "scp"
+            result["method"] = method
+            pull_method = method in ("tftp", "ftp")
             if pull_method:
                 # The switch pulls the file; the pre-check session stays open.
-                set_phase(host, "TRANSFER", "%s pull" % TRANSFER_METHOD)
-                if TRANSFER_METHOD == "ftp":
+                set_phase(host, "TRANSFER", "%s pull" % method)
+                if method == "ftp":
                     tr = transfer_firmware_ftp(conn, dev, dev.fw_file)
                 else:
                     tr = transfer_firmware_tftp(conn, dev, dev.fw_file)
@@ -4534,6 +4548,15 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
                 conn = None
                 with large_guard(is_large_model(dev.model)):
                     tr = transfer_firmware(dev, user, pw, dev.fw_file, enable_pw)
+            if not tr.get("ok") and TRANSFER_METHOD == "auto" and pull_method:
+                dev_log(host, "WARN", "%s pull failed (%s); trying SCP push"
+                        % (method, tr.get("error")))
+                _disconnect(conn)
+                conn = None
+                with large_guard(is_large_model(dev.model)):
+                    tr = transfer_firmware(dev, user, pw, dev.fw_file, enable_pw)
+                pull_method = False
+                method = "scp"
             if not tr.get("ok"):
                 result["error"] = tr.get("error") or "transfer failed"
                 update_record(host, status="FAILED", stage="TRANSFER",
@@ -4550,7 +4573,7 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
                               if dev.fw_file else 0)
                 if size is None or (local_size and abs(size - local_size) > 4096):
                     result["error"] = ("size mismatch after %s: remote=%s local=%s"
-                                       % (TRANSFER_METHOD, size, local_size))
+                                       % (method, size, local_size))
                     update_record(host, status="FAILED", stage="TRANSFER",
                                   error=result["error"])
                     dev_log(host, "ERROR", result["error"])
@@ -6300,6 +6323,11 @@ def run_validation(verbose: bool = True) -> int:
         assign_topology_hops([core, acc1, acc2])
         return (core.hop, acc1.hop, acc2.hop) == (0, 1, 2)
 
+    def t_auto_transfer_method() -> bool:
+        src = inspect.getsource(transfer_worker)
+        return '"ftp" if platform == "classic" else "scp"' in src
+
+    add("auto transfer picks per platform", t_auto_transfer_method)
     add("topology hop depth", t_topology_hops)
     add("ssh bulk tuning tiers", t_ssh_bulk_tiers)
     add("ssh bulk revert", t_ssh_bulk_revert)

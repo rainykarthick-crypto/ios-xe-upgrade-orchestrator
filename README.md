@@ -30,6 +30,8 @@ created next to the executable on first run.
   window-size` on IOS-XE, `ip ssh window-size` on classic), then reverted
 - Built-in TFTP server (RFC 1350, read-only)
 - Built-in FTP server (passive mode, read-only)
+- **Auto** method: classic IOS pulls over FTP (no SSH crypto in the data
+  path, much faster on 2960X), IOS-XE uses SCP push, with a fallback
 - SCP collector that receives images and configs pushed from a switch
 - Configurable transfer slots, install workers and large-model slots
 

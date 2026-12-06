@@ -1079,6 +1079,29 @@ def check_run_ftp() -> str:
     return True
 
 
+def check_auto_method() -> str:
+    """Auto mode: a classic switch must be served over FTP."""
+    (TMP / "locations" / "Auto.txt").write_text(
+        "AUTO-SW1=192.0.2.71\n", encoding="utf-8")
+    REG["192.0.2.71"] = Sim("AUTO-SW1", "192.0.2.71")
+    orch.transfer_firmware = orch._real_transfer_firmware
+    code, d = jpost("/api/run", {"locations": ["Auto"], "method": "auto",
+                                 "dry_run": False, "verify_hash": True})
+    if code != 200:
+        return d.get("error", "auto run failed to start")
+    if not wait_run():
+        return "auto run did not finish"
+    state = jget("/api/state")
+    rec = next((r for r in state["records"] if r["hostname"] == "AUTO-SW1"), None)
+    if not rec:
+        return "no record for AUTO-SW1"
+    if rec["status"] != "DONE":
+        return "status %s: %s" % (rec["status"], rec["error"])
+    if rec.get("post_version") != orch.CLASSIC_TARGET_VERSION:
+        return "post version %s" % rec.get("post_version")
+    return True
+
+
 def check_wave_order() -> str:
     """Access must finish before the core wave starts."""
     (TMP / "locations" / "Waves.txt").write_text(
@@ -1444,6 +1467,7 @@ check("upgrade run - SCP push", check_run_scp)
 check("sha256 preferred over md5", check_hash_strength)
 check("upgrade run - TFTP pull", check_run_tftp)
 check("upgrade run - FTP pull", check_run_ftp)
+check("auto transfer chooses FTP for classic", check_auto_method)
 check("run only the selected devices", check_device_selection)
 check("staged order: access before core", check_wave_order)
 check("backups stored by location and IP", check_backup_layout)

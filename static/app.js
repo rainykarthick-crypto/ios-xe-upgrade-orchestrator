@@ -394,7 +394,10 @@ function setMethod(method) {
     ? "The switch pulls the image from the built-in TFTP server."
     : name === "ftp"
       ? "The switch pulls the image from the built-in FTP server (passive mode)."
-      : "The console copies the image to the switch over SSH.";
+      : name === "auto"
+        ? "Classic IOS pulls over FTP (no SSH crypto); IOS-XE uses SCP push. " +
+          "Falls back to the other path if one fails."
+        : "The console copies the image to the switch over SSH.";
 }
 
 function currentMethod() {

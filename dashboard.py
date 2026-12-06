@@ -21,6 +21,7 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import ssl
 import sys
 import threading
@@ -452,8 +453,8 @@ def start_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     orch.RUN_TICKET = ticket
 
     method = str(payload.get("method") or SETTINGS["method"] or "scp").lower()
-    if method not in ("scp", "tftp", "ftp"):
-        raise ApiError(400, "method must be scp, tftp or ftp")
+    if method not in ("scp", "tftp", "ftp", "auto"):
+        raise ApiError(400, "method must be scp, tftp, ftp or auto")
 
     apply_base()
     orch.load_model_catalogue()
@@ -471,14 +472,20 @@ def start_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         server, error = orch.ensure_tftp_server()
         if server is None:
             raise ApiError(400, "TFTP server could not start: %s" % error)
-    elif method == "ftp":
+    elif method in ("ftp", "auto"):
         orch.FTP_USER = str(payload.get("ftp_user") or SETTINGS.get("ftp_user") or "collector")
         orch.FTP_PASSWORD = str(payload.get("ftp_password")
                                or CREDS.get("ftp_password") or "")
+        if method == "auto" and not orch.FTP_PASSWORD:
+            # the switch receives the password inside the copy URL
+            orch.FTP_PASSWORD = secrets.token_urlsafe(9)
         orch.FTP_PORT = int(SETTINGS.get("ftp_port") or 21)
         server, error = orch.ensure_ftp_server()
         if server is None:
-            raise ApiError(400, "FTP server could not start: %s" % error)
+            if method == "ftp":
+                raise ApiError(400, "FTP server could not start: %s" % error)
+            add_event("WARN", "auto mode: FTP unavailable (%s); classic switches "
+                              "will use SCP" % error)
 
     with STATE_LOCK:
         RUN.update({"id": orch.RUN_ID, "active": True, "started": time.time(),
@@ -1498,8 +1505,11 @@ def live_preflight(payload: Dict[str, Any]) -> Dict[str, Any]:
                 row["space_ok"] = free >= need
                 if not row["space_ok"]:
                     row["problems"].append("insufficient flash space")
+            row_method = method
+            if row_method == "auto":
+                row_method = ("ftp" if row.get("platform") == "classic" else "scp")
             row["commands"] = planned_commands(row["model"], row["version"], fw,
-                                               row["members"], method)
+                                               row["members"], row_method)
         except Exception as exc:
             row["problems"].append("%s: %s" % (type(exc).__name__, exc))
         finally:
@@ -2224,7 +2234,7 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get("base"):
                     candidate = Path(str(body["base"])).expanduser()
                     SETTINGS["base"] = str(candidate)
-                if body.get("method") in ("scp", "tftp", "ftp"):
+                if body.get("method") in ("scp", "tftp", "ftp", "auto"):
                     SETTINGS["method"] = body["method"]
                 if body.get("tftp_port"):
                     SETTINGS["tftp_port"] = int(body["tftp_port"])
