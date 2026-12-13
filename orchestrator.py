@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.05"
 
@@ -3262,6 +3262,162 @@ def save_config_snapshot(conn: Any, host: str, location: str, ip: str,
         return ""
 
 
+def _config_upload_urls(dev: Any, filename: str) -> List[Tuple[str, str]]:
+    """Where a switch can push its running-config, best first."""
+    urls: List[Tuple[str, str]] = []
+    if probe_local_ip is not None and dev is not None:
+        server_ip = FTP_SERVER_IP or probe_local_ip(getattr(dev, "ip", "") or "")
+    else:
+        server_ip = FTP_SERVER_IP or "127.0.0.1"
+    if _FTP_INSTANCE is not None and _FTP_INSTANCE.running and FTP_PASSWORD:
+        port = "" if _FTP_INSTANCE.port == 21 else ":%d" % _FTP_INSTANCE.port
+        urls.append(("ftp", "ftp://%s:%s@%s%s/%s"
+                     % (FTP_USER, FTP_PASSWORD, server_ip, port, filename)))
+    if _TFTP_INSTANCE is not None and _TFTP_INSTANCE.running:
+        port = "" if _TFTP_INSTANCE.port == 69 else ":%d" % _TFTP_INSTANCE.port
+        urls.append(("tftp", "tftp://%s%s/%s" % (server_ip, port, filename)))
+    return urls
+
+
+def _push_config(conn: Any, host: str, url: str, filename: str = "",
+                 deadline: int = 60) -> bool:
+    """Send `copy running-config <url>`, answer prompts, wait for the file."""
+    if conn is None:
+        return False
+    try:
+        conn.write_channel("copy running-config %s\n" % url)
+    except Exception:
+        return False
+    dev_log(host, "CMD", "copy running-config %s" % _mask_secrets(url))
+    buf = ""
+    answered = False
+    end = time.time() + deadline
+    last_data = time.time()
+    incoming = (BACKUP_DIR / "incoming" / filename) if filename else None
+    part = (BACKUP_DIR / "incoming" / (filename + ".part")) if filename else None
+    while time.time() < end:
+        if time.time() - last_data > 4:
+            return False
+        if incoming is not None and incoming.is_file() and not part.exists():
+            if incoming.stat().st_size > 0:
+                return True
+        try:
+            data = _poll_read(conn)
+        except Exception:
+            return False
+        if data:
+            last_data = time.time()
+            buf += data
+            buf = buf[-4000:]
+            low = buf.lower()
+            if not answered and ("destination filename" in low
+                                 or "[yes/no]" in low or "[confirm]" in low):
+                try:
+                    conn.write_channel("\n")
+                except Exception:
+                    return False
+                answered = True
+            if "%error" in low or "error opening" in low or "% invalid" in low:
+                return False
+        if "bytes copied" in buf.lower() or "copied in" in buf.lower():
+            if buf.rstrip().endswith("#") or buf.rstrip().endswith(">"):
+                return True
+        if answered and (buf.rstrip().endswith("#") or buf.rstrip().endswith(">")):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def _await_config_file(filename: str, wait_sec: int = 30) -> Optional[Path]:
+    folder = BACKUP_DIR / "incoming"
+    path = folder / filename
+    part = folder / (filename + ".part")
+    end = time.time() + wait_sec
+    while time.time() < end:
+        if path.is_file() and not part.exists() and path.stat().st_size > 0:
+            return path
+        time.sleep(0.3)
+    return None
+
+
+def _config_looks_valid(text: str) -> bool:
+    low = (text or "").lower()
+    return ("current configuration" in low or "building configuration" in low) \
+        and ("\nend\n" in ("\n" + low + "\n") or "version " in low)
+
+
+def backup_config_fast(conn: Any, host: str, location: str = "", ip: str = "",
+                       name: str = "", dev: Any = None, user: str = "",
+                       pw: str = "", enable: str = "") -> Tuple[str, str]:
+    """Back up the running config: FTP push, then TFTP push, then SSH.
+
+    The copy commands run on their own short session so a prompt quirk can
+    never disturb the session the transfer and install phases depend on.
+    """
+    _ensure_dir(BACKUP_DIR / "incoming")
+    for starter in (ensure_tftp_server, ensure_ftp_server):
+        try:
+            starter()
+        except Exception:
+            pass
+    filename = "%s_%s_pre.cfg" % (_safe_path_part(host), RUN_ID)
+    push_conn = conn
+    own_conn = None
+    if user and dev is not None and getattr(dev, "ip", ""):
+        own_conn = do_connect(dev.ip, host, user, pw, enable)
+        if own_conn is not None:
+            push_conn = own_conn
+    try:
+        for method, url in _config_upload_urls(dev, filename):
+            started = time.time()
+            try:
+                if push_conn is None or not _session_is_alive(push_conn):
+                    dev_log(host, "WARN", "backup over %s skipped: no session"
+                            % method.upper())
+                    continue
+                if not _push_config(push_conn, host, url, filename):
+                    dev_log(host, "WARN", "backup over %s was refused" % method.upper())
+                    continue
+                path = _await_config_file(filename, 30)
+                if path is None:
+                    dev_log(host, "WARN", "backup over %s never arrived" % method.upper())
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                if not _config_looks_valid(text):
+                    dev_log(host, "WARN", "backup over %s looked incomplete"
+                            % method.upper())
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                    continue
+                save_config_snapshot(push_conn, host, location, ip, "pre", text,
+                                     name=name)
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                dev_log(host, "OK", "backup via %s: %d lines, %d KB in %.1fs"
+                        % (method.upper(), len(text.splitlines()),
+                           len(text) // 1024, time.time() - started))
+                return (text, method)
+            except Exception as exc:
+                dev_log(host, "WARN", "backup over %s failed: %s"
+                        % (method.upper(), exc))
+    finally:
+        if own_conn is not None:
+            _disconnect(own_conn)
+    started = time.time()
+    text = _sh(conn, "show running-config", 90, host)
+    if text:
+        save_config_snapshot(conn, host, location, ip, "pre", text, name=name)
+        dev_log(host, "OK", "backup via SSH: %d lines in %.1fs"
+                % (len(text.splitlines()), time.time() - started))
+        return (text, "ssh")
+    dev_log(host, "WARN", "running-config came back empty; backup skipped")
+    return ("", "")
+
+
 def backup_config(conn: Any, host: str, location: str = "", ip: str = "",
                   name: str = "") -> str:
     """Snapshot the running config before anything is changed."""
@@ -3865,7 +4021,8 @@ def ensure_tftp_server(host_ip: str = "", port: Optional[int] = None) -> Tuple[A
     bind_ip = host_ip or TFTP_SERVER_IP or "0.0.0.0"
     bind_port = int(TFTP_PORT if port is None else port)
     try:
-        server = TFTPServer(str(FIRMWARE_DIR), host=bind_ip, port=bind_port)
+        server = TFTPServer(str(FIRMWARE_DIR), host=bind_ip, port=bind_port,
+                            upload_dir=str(BACKUP_DIR / "incoming"))
         server.start()
     except Exception as exc:
         return (None, "cannot start TFTP server on %s:%s: %s" % (bind_ip, bind_port, exc))
@@ -3915,7 +4072,9 @@ def _tftp_copy(conn: Any, host: str, url: str, remote_name: str,
     command = "copy %s flash:%s" % (url, remote_name)
     try:
         conn.write_channel(command + "\n")
-    except Exception:
+    except Exception as exc:
+        dev_log(host, "WARN", "copy write failed: %s (closed=%s)"
+                % (exc, getattr(conn, "closed", "n/a")))
         return (False, "session write failed")
     dev_log(host, "CMD", _mask_secrets(command))
 
@@ -4020,13 +4179,22 @@ def ensure_ftp_server(host_ip: str = "", port: Optional[int] = None) -> Tuple[An
     if not FTP_PASSWORD:
         return (None, "set an FTP collector password before using FTP")
     if _FTP_INSTANCE is not None and _FTP_INSTANCE.running:
-        return (_FTP_INSTANCE, "")
+        same_port = getattr(_FTP_INSTANCE, "port", 0) == int(
+            FTP_PORT if port is None else port)
+        same_user = getattr(_FTP_INSTANCE, "username", "") == FTP_USER
+        same_pass = getattr(_FTP_INSTANCE, "password", "") == FTP_PASSWORD
+        if same_port and same_user and same_pass:
+            return (_FTP_INSTANCE, "")
+        # settings changed since this server started: restart with the new
+        # credentials so the switches do not get 530 Login incorrect
+        stop_ftp_server()
     _ensure_dir(FIRMWARE_DIR)
     bind_ip = host_ip or FTP_SERVER_IP or "0.0.0.0"
     bind_port = int(FTP_PORT if port is None else port)
     try:
         server = FtpServeServer(str(FIRMWARE_DIR), FTP_USER, FTP_PASSWORD,
-                                host=bind_ip, port=bind_port)
+                                host=bind_ip, port=bind_port,
+                                upload_dir=str(BACKUP_DIR / "incoming"))
         server.start()
     except Exception as exc:
         return (None, "cannot start FTP server on %s:%s: %s" % (bind_ip, bind_port, exc))
@@ -4658,7 +4826,7 @@ RECORD_FIELDS = ["hostname", "ip", "location", "model", "status", "stage",
                  "rollback_image", "md5_ok", "boot_ok", "commit_ok",
                  "device_name", "install_started", "reboot_detected",
                  "verify_pending", "clock_corrected", "config_diff_lines",
-                 "duration_sec", "attempts", "error"]
+                 "duration_sec", "attempts", "error", "backup_method"]
 
 
 def dev_key(dev: Any) -> str:
@@ -4909,9 +5077,23 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
                         info["label"] = discovered
         update_record(host, device_name=dev.device_name)
 
-        set_phase(host, "PRE-CHECK", "backing up config")
-        result["pre_config"] = backup_config(conn, host, dev.location, dev.ip,
-                                             name=dev.device_name)
+        set_phase(host, "PRE-CHECK", "backup: ftp/tftp push")
+        pre_text, backup_method = backup_config_fast(conn, host, dev.location,
+                                                     dev.ip, name=dev.device_name,
+                                                     dev=dev, user=user, pw=pw,
+                                                     enable=enable_pw)
+        result["pre_config"] = pre_text
+        update_record(host, backup_method=backup_method)
+        # The backup ran on its own session; always hand the transfer phase a
+        # clean one so nothing the copy command did can leak into it.
+        if conn is not None:
+            _disconnect(conn)
+        conn = robust_reconnect(host, dev.ip, user, pw, enable_pw, 3, 5)
+        if conn is None:
+            update_record(host, status="FAILED", error="session lost after backup")
+            set_phase(host, "FAILED", "session lost after backup")
+            result["error"] = "session lost after backup"
+            return result
         dev_live_log(host, "precheck: %s %s, %d member(s), image %s"
                      % (dev.model or "?", dev.start_version or "?",
                         result.get("members", 1), dev.fw_file or "?"))
@@ -7125,6 +7307,13 @@ def run_validation(verbose: bool = True) -> int:
             DEV_CANCEL.clear()
         return hit and not cancel_requested("HOST-A")
 
+    def t_config_validity() -> bool:
+        good = "Building configuration...\nhostname X\nversion 17.18\nend\n"
+        bad = "Destination filename [x]?\n"
+        return (_config_looks_valid(good) and not _config_looks_valid(bad)
+                and not _config_looks_valid(""))
+
+    add("config upload validation", t_config_validity)
     def t_version_from_image() -> bool:
         return (version_from_image("cat9k_lite_iosxe.17.18.05.SPA.bin") == "17.18.05"
                 and version_from_image("cat3k_caa-universalk9.16.12.14.SPA.bin") == "16.12.14"

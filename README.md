@@ -52,7 +52,8 @@ created next to the executable on first run.
 - **Auto** is the default method: every switch pulls over FTP (no SSH crypto
   or window in the data path), falling back to SCP push if the pull fails
 - SCP collector that receives images and configs pushed from a switch
-- Configurable transfer slots, install workers and large-model slots
+- Configurable transfer slots (default 8), install workers (default 10) and
+  large-model slots
 
 **Fleet work**
 - Locations from simple `hostname=ip` files; repeated lines are collapsed, so
@@ -113,6 +114,12 @@ created next to the executable on first run.
 - Optional webhook notification (counts only by default)
 - Config snapshots before and after each upgrade, stored as
   `backups/<location>/<ip>/<host>_<run>_pre|post.cfg`
+- The pre-upgrade backup is pushed by the switch over FTP first, then TFTP,
+  then SSH `show running-config`; the file is checked for a complete config
+  before the device moves on, and the method used is recorded per device
+- Firmware still moves by SCP push (native tuned channel, pscp fallback);
+  the FTP/TFTP servers are used for image pulls and for backups, so the two
+  never compete for the same SSH session
 - CSV/JSON reports, rollback procedure per run
 
 ### Topology map and upgrade plan

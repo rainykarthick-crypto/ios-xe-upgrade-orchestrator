@@ -448,7 +448,7 @@ def jpost(path: str, body: Any) -> Tuple[int, Dict[str, Any]]:
     return code, json.loads(raw.decode())
 
 
-def wait_run(timeout: float = 180.0) -> bool:
+def wait_run(timeout: float = 300.0) -> bool:
     deadline = time.time() + timeout
     time.sleep(0.4)
     while time.time() < deadline:
@@ -915,6 +915,72 @@ def check_site_audit() -> str:
         return "diagnosis cause %r" % devices[0].get("cause")
     if not devices[0].get("action"):
         return "diagnosis has no next step"
+    return True
+
+
+def check_config_upload() -> str:
+    import ftplib
+    import io
+    import socket
+    import struct
+    from ftp_server import FtpServeServer
+    from tftp_server import TFTPServer, OP_WRQ, OP_DATA, OP_ACK
+
+    incoming = TMP / "backups" / "incoming"
+    incoming.mkdir(parents=True, exist_ok=True)
+    port = 2126
+    server = FtpServeServer(str(TMP / "firmware"), "collector", "secret",
+                            host="127.0.0.1", port=port, upload_dir=str(incoming))
+    server.start()
+    try:
+        client = ftplib.FTP()
+        client.connect("127.0.0.1", server.port, timeout=10)
+        client.login("collector", "secret")
+        payload = b"Building configuration...\nhostname TEST\nversion 17.18\nend\n"
+        client.storbinary("STOR ftp_test.cfg", io.BytesIO(payload))
+        client.quit()
+        target = incoming / "ftp_test.cfg"
+        if not target.is_file() or target.read_bytes() != payload:
+            return "FTP upload did not land"
+        try:
+            client = ftplib.FTP()
+            client.connect("127.0.0.1", server.port, timeout=10)
+            client.login("collector", "secret")
+            client.storbinary("STOR hack.bin", io.BytesIO(b"x"))
+            client.quit()
+            return "FTP accepted a .bin upload"
+        except ftplib.error_perm:
+            pass
+    finally:
+        server.stop()
+
+    tport = 6969
+    tftp = TFTPServer(str(TMP / "firmware"), host="127.0.0.1", port=tport,
+                      upload_dir=str(incoming))
+    tftp.start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(5)
+    try:
+        body = b"Building configuration...\nhostname TFTP\nend\n"
+        request = struct.pack("!H", OP_WRQ) + b"tftp_test.cfg\x00octet\x00"
+        sock.sendto(request, ("127.0.0.1", tport))
+        ack, peer = sock.recvfrom(1024)
+        if struct.unpack("!H", ack[:2])[0] != OP_ACK or ack[2:4] != b"\x00\x00":
+            return "TFTP WRQ was not acknowledged"
+        sock.sendto(struct.pack("!HH", OP_DATA, 1) + body, peer)
+        ack, _peer = sock.recvfrom(1024)
+        if struct.unpack("!HH", ack[:4])[0] != OP_ACK:
+            return "TFTP data was not acknowledged"
+    finally:
+        sock.close()
+        tftp.stop()
+    target = incoming / "tftp_test.cfg"
+    for _ in range(20):
+        if target.is_file() and target.stat().st_size:
+            break
+        time.sleep(0.2)
+    if not target.is_file() or target.read_bytes() != body:
+        return "TFTP upload did not land"
     return True
 
 
@@ -1764,6 +1830,7 @@ check("site kit export", check_kit_export)
 check("site audit and diagnostics", check_site_audit)
 check("device retry and cancel guards", check_device_controls)
 check("release list and inventory add", check_release_and_inventory)
+check("config upload over FTP and TFTP", check_config_upload)
 check("config backup diff and restore", check_config_tools)
 check("activity log stream", check_logs)
 check("API token enforcement", check_auth_token)
@@ -1783,6 +1850,9 @@ print("\n  %d/%d checks passed\n" % (passed, len(RESULTS)))
 SERVER.shutdown()
 SERVER.server_close()
 orch.stop_tftp_server()
-shutil.rmtree(TMP, ignore_errors=True)
+if os.environ.get("SMOKE_KEEP"):
+    print("  workspace kept: %s" % TMP)
+else:
+    shutil.rmtree(TMP, ignore_errors=True)
 
 sys.exit(0 if passed == len(RESULTS) else 1)

@@ -110,7 +110,7 @@ SETTINGS = {
     "scp_user": "collector",
     "ftp_port": 21,
     "ftp_user": "collector",
-    "transfer_slots": 5,
+    "transfer_slots": 8,
     "install_workers": 10,
     "large_slots": 3,
     "reboot_slots": 0,
@@ -1377,15 +1377,19 @@ def ftp_start(payload: Dict[str, Any]) -> Dict[str, Any]:
     password = str(payload.get("password") or CREDS.get("ftp_password") or "")
     if not password:
         raise ApiError(400, "set an FTP collector password first")
+    upload_dir = base_path() / "backups" / "incoming"
+    upload_dir.mkdir(parents=True, exist_ok=True)
     instance = ftp_server.FtpServeServer(
         str(base_path() / "firmware"), user, password,
         host=str(payload.get("host") or "0.0.0.0"),
-        port=int(payload.get("port") or SETTINGS["ftp_port"] or 21))
+        port=int(payload.get("port") or SETTINGS["ftp_port"] or 21),
+        upload_dir=str(upload_dir))
     try:
         instance.start()
     except Exception as exc:
         raise ApiError(400, "FTP server could not start: %s" % exc)
     FTP["instance"] = instance
+    orch._FTP_INSTANCE = instance
     orch.FTP_USER = user
     orch.FTP_PASSWORD = password
     orch.FTP_PORT = instance.port
@@ -1401,6 +1405,7 @@ def ftp_stop() -> Dict[str, Any]:
         except Exception:
             pass
     FTP["instance"] = None
+    orch._FTP_INSTANCE = None
     add_event("INFO", "FTP server stopped")
     return ftp_status()
 
@@ -2131,7 +2136,7 @@ def save_rollout_plan(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 def apply_run_settings(locations: List[str]) -> None:
     """Push the operator's agent counts and rollout plan into the engine."""
-    orch.TRANSFER_SLOTS = max(1, int(SETTINGS.get("transfer_slots", 5)))
+    orch.TRANSFER_SLOTS = max(1, int(SETTINGS.get("transfer_slots", 8)))
     orch.INSTALL_WORKERS = max(1, int(SETTINGS.get("install_workers", 10)))
     orch.LARGE_MODEL_PARALLEL = max(1, int(SETTINGS.get("large_slots", 3)))
     orch.MAX_CONCURRENT_REBOOTS = max(0, int(SETTINGS.get("reboot_slots", 0)))

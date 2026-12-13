@@ -27,11 +27,17 @@ DATA_BACKLOG = 4
 
 
 class FtpServeServer:
-    """Minimal passive-mode FTP server rooted at ``root``."""
+    """Minimal passive-mode FTP server rooted at ``root``.
+
+    ``upload_dir`` enables authenticated STOR of ``.cfg`` files only, used by
+    switches to push their running-config for backup.
+    """
 
     def __init__(self, root: str, username: str, password: str,
-                 host: str = "0.0.0.0", port: int = 21) -> None:
+                 host: str = "0.0.0.0", port: int = 21,
+                 upload_dir: str = "") -> None:
         self.root = os.path.abspath(root)
+        self.upload_dir = os.path.abspath(upload_dir) if upload_dir else ""
         self.username = username
         self.password = password
         self.host = host
@@ -44,6 +50,7 @@ class FtpServeServer:
         self.completed = 0
         self.failed = 0
         self.bytes_sent = 0
+        self.bytes_received = 0
         self.started_at = 0.0
         self.error = ""
 
@@ -158,8 +165,7 @@ class FtpServeServer:
                 elif verb == "RETR":
                     self._retr(client, session, arg)
                 elif verb in ("STOR", "STOU", "APPE"):
-                    self.failed += 1
-                    self._say(client, "550 Uploads are disabled")
+                    self._stor(client, session, arg)
                 elif verb == "PORT":
                     self._say(client, "502 Active mode is not supported")
                 elif verb == "QUIT":
@@ -203,6 +209,65 @@ class FtpServeServer:
             except Exception:
                 pass
         session["pasv"] = None
+
+    def _stor(self, client: Any, session: Dict[str, Any], name: str) -> None:
+        if not session.get("authed"):
+            self._say(client, "530 Not logged in")
+            return
+        if not self.upload_dir:
+            self._say(client, "550 Uploads are disabled")
+            self.failed += 1
+            return
+        safe = os.path.basename(str(name or "").replace("\\", "/")).strip()
+        if not safe.lower().endswith(".cfg"):
+            self._say(client, "550 Only .cfg uploads are accepted")
+            self.failed += 1
+            return
+        listener = session.get("pasv")
+        if listener is None:
+            self._say(client, "425 Use PASV first")
+            return
+        os.makedirs(self.upload_dir, exist_ok=True)
+        path = os.path.join(self.upload_dir, safe)
+        tmp = path + ".part"
+        received = 0
+        ok = True
+        data = None
+        try:
+            self._say(client, "150 Ok to send data")
+            data, _peer = listener.accept()
+            data.settimeout(60)
+            with open(tmp, "wb") as fh:
+                while True:
+                    chunk = data.recv(65536)
+                    if not chunk:
+                        break
+                    received += len(chunk)
+                    if received > MAX_FILE_BYTES:
+                        raise IOError("file too large")
+                    fh.write(chunk)
+            os.replace(tmp, path)
+        except Exception as exc:
+            ok = False
+            self.error = "ftp receive failed: %s" % exc
+        finally:
+            if data is not None:
+                try:
+                    data.close()
+                except Exception:
+                    pass
+            self._close_pasv(session)
+        if ok:
+            self.completed += 1
+            self.bytes_received += received
+            self._say(client, "226 Transfer complete (%d bytes)" % received)
+        else:
+            self.failed += 1
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            self._say(client, "426 Transfer aborted")
 
     def _size(self, client: Any, name: str) -> None:
         path = self._path_for(name)

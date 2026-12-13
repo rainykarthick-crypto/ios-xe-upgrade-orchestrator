@@ -42,8 +42,10 @@ class TFTPServer:
     """A threaded, read-only TFTP server rooted at ``root``."""
 
     def __init__(self, root: str, host: str = "0.0.0.0", port: int = 69,
-                 timeout: float = ACK_TIMEOUT, retries: int = MAX_RETRIES) -> None:
+                 timeout: float = ACK_TIMEOUT, retries: int = MAX_RETRIES,
+                 upload_dir: str = "") -> None:
         self.root = os.path.abspath(root)
+        self.upload_dir = os.path.abspath(upload_dir) if upload_dir else ""
         self.host = host
         self.port = int(port)
         self.timeout = float(timeout)
@@ -56,6 +58,7 @@ class TFTPServer:
         self.completed = 0
         self.failed = 0
         self.bytes_sent = 0
+        self.bytes_received = 0
         self.started_at = 0.0
         self.error = ""
 
@@ -109,6 +112,7 @@ class TFTPServer:
             "completed": self.completed,
             "failed": self.failed,
             "bytes_sent": self.bytes_sent,
+            "bytes_received": self.bytes_received,
             "uptime": int(time.time() - self.started_at) if self.started_at else 0,
             "error": self.error,
         }
@@ -128,8 +132,9 @@ class TFTPServer:
             try:
                 opcode = struct.unpack("!H", data[:2])[0]
                 if opcode == OP_WRQ:
-                    self._send_error(sock, addr, ERR_ACCESS, "write requests are disabled")
-                    self.failed += 1
+                    name, _mode = self._parse_request(data)
+                    threading.Thread(target=self._recv_file, args=(name, addr),
+                                     name="tftp-recv", daemon=True).start()
                     continue
                 if opcode != OP_RRQ:
                     self._send_error(sock, addr, ERR_ILLEGAL, "illegal TFTP operation")
@@ -139,6 +144,65 @@ class TFTPServer:
                                  name="tftp-xfer", daemon=True).start()
             except Exception as exc:
                 self.error = str(exc)
+
+    def _recv_file(self, name: str, addr: Tuple[str, int]) -> None:
+        """Receive a config pushed by a switch (WRQ), .cfg only."""
+        safe = os.path.basename(str(name or "").replace("\\", "/")).strip()
+        if not self.upload_dir or not safe.lower().endswith(".cfg"):
+            self._send_error(self._sock, addr, ERR_ACCESS, "uploads are disabled")
+            self.failed += 1
+            return
+        os.makedirs(self.upload_dir, exist_ok=True)
+        path = os.path.join(self.upload_dir, safe)
+        tmp = path + ".part"
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        received = 0
+        block = 1
+        ok = True
+        try:
+            sock.bind(("0.0.0.0", 0))
+            sock.settimeout(self.timeout)
+            sock.sendto(struct.pack("!HH", OP_ACK, 0), addr)
+            with open(tmp, "wb") as fh:
+                while True:
+                    data, peer = sock.recvfrom(BLOCK_SIZE + 4)
+                    if peer[1] != addr[1]:
+                        self._send_error(sock, peer, ERR_UNKNOWN_TID,
+                                         "unknown transfer id")
+                        continue
+                    opcode = struct.unpack("!H", data[:2])[0]
+                    if opcode == OP_ERROR:
+                        raise IOError("client sent an error")
+                    if opcode != OP_DATA:
+                        continue
+                    number = struct.unpack("!H", data[2:4])[0]
+                    if number != (block & 0xFFFF):
+                        continue
+                    payload = data[4:]
+                    fh.write(payload)
+                    received += len(payload)
+                    sock.sendto(struct.pack("!HH", OP_ACK, number), addr)
+                    if len(payload) < BLOCK_SIZE:
+                        break
+                    block += 1
+            os.replace(tmp, path)
+        except Exception as exc:
+            ok = False
+            self.error = "tftp receive failed: %s" % exc
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        if ok:
+            self.completed += 1
+            self.bytes_received += received
+        else:
+            self.failed += 1
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
     @staticmethod
     def _parse_request(data: bytes) -> Tuple[str, str]:
