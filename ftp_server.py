@@ -22,6 +22,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+MAX_CONFIG_BYTES = 16 * 1024 * 1024
 MAX_FILE_BYTES = 4 * 1024 * 1024 * 1024
 DATA_BACKLOG = 4
 
@@ -243,8 +244,8 @@ class FtpServeServer:
                     if not chunk:
                         break
                     received += len(chunk)
-                    if received > MAX_FILE_BYTES:
-                        raise IOError("file too large")
+                    if received > MAX_CONFIG_BYTES:
+                        raise IOError("config upload too large")
                     fh.write(chunk)
             os.replace(tmp, path)
         except Exception as exc:

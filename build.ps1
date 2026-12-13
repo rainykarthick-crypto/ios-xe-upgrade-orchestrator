@@ -12,6 +12,8 @@ python -m PyInstaller --noconfirm --clean --onefile --console --name IOSXE-Upgra
     --exclude-module unittest `
     --exclude-module pydoc `
     --exclude-module doctest `
+    --version-file "version_info.txt" `
+    --noupx `
     --hidden-import orchestrator `
     --hidden-import tftp_server `
     --hidden-import ftp_server `

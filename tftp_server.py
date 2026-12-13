@@ -33,6 +33,7 @@ ERR_DISK_FULL = 3
 ERR_ILLEGAL = 4
 ERR_UNKNOWN_TID = 5
 
+MAX_CONFIG_BYTES = 16 * 1024 * 1024
 BLOCK_SIZE = 512
 MAX_RETRIES = 5
 ACK_TIMEOUT = 3.0
@@ -179,8 +180,10 @@ class TFTPServer:
                     if number != (block & 0xFFFF):
                         continue
                     payload = data[4:]
-                    fh.write(payload)
                     received += len(payload)
+                    if received > MAX_CONFIG_BYTES:
+                        raise IOError("config upload too large")
+                    fh.write(payload)
                     sock.sendto(struct.pack("!HH", OP_ACK, number), addr)
                     if len(payload) < BLOCK_SIZE:
                         break
