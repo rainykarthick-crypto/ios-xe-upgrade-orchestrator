@@ -918,6 +918,41 @@ def check_site_audit() -> str:
     return True
 
 
+def check_release_and_inventory() -> str:
+    d = jget("/api/releases")
+    releases = (d or {}).get("releases") or []
+    if not releases:
+        return "no releases listed"
+    if not any("version" in rel for rel in releases):
+        return "release entries have no version"
+    folder = TMP / "locations"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "AuditAdd.txt"
+    target.write_text("SEED-SW=192.0.2.210\n", encoding="utf-8")
+    try:
+        code, d = jpost("/api/inventory/add",
+                        {"location": "AuditAdd", "hostname": "NEW-SW", "ip": "192.0.2.211"})
+        if code != 200:
+            return d.get("error", "add failed")
+        text = target.read_text(encoding="utf-8")
+        if "NEW-SW=192.0.2.211" not in text:
+            return "device not written to the location file"
+        code, d = jpost("/api/inventory/add",
+                        {"location": "AuditAdd", "hostname": "NEW-SW", "ip": "192.0.2.211"})
+        if code != 409:
+            return "duplicate add returned %s" % code
+        code, d = jpost("/api/inventory/add",
+                        {"location": "AuditAdd", "hostname": "BAD", "ip": "not-an-ip"})
+        if code != 400:
+            return "bad ip returned %s" % code
+    finally:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+    return True
+
+
 def check_device_controls() -> str:
     code, d = jpost("/api/device/retry", {})
     if code != 400:
@@ -1728,6 +1763,7 @@ check("excel report workbook", check_excel_report)
 check("site kit export", check_kit_export)
 check("site audit and diagnostics", check_site_audit)
 check("device retry and cancel guards", check_device_controls)
+check("release list and inventory add", check_release_and_inventory)
 check("config backup diff and restore", check_config_tools)
 check("activity log stream", check_logs)
 check("API token enforcement", check_auth_token)

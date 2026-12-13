@@ -622,3 +622,9 @@ select option { background: var(--panel); color: var(--text); }
   cursor: pointer;
 }
 .card-btn:hover { border-color: var(--accent); color: #fff; }
+
+.map-node.unknown .node-rect {
+  stroke: #f0b429; stroke-dasharray: 5 4; fill: rgba(240, 180, 41, 0.06);
+}
+.map-node.unknown .node-title { fill: #f4c76a; }
+.map-link.unknown { stroke: #f0b429; stroke-dasharray: 6 5; opacity: 0.85; }

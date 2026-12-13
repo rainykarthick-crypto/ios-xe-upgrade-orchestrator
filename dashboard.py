@@ -624,6 +624,74 @@ def retry_device(payload: Dict[str, Any]) -> Dict[str, Any]:
     return start_run(body)
 
 
+def available_releases() -> Dict[str, Any]:
+    """Releases found in the firmware folder, plus the catalogue targets."""
+    apply_base()
+    seen: Dict[str, Dict[str, Any]] = {}
+    folder = base_path() / "firmware"
+    try:
+        names = sorted(folder.iterdir())
+    except OSError:
+        names = []
+    for item in names:
+        name = item.name
+        if not name.lower().endswith(".bin"):
+            continue
+        version = orch.version_from_image(name)
+        if not version:
+            continue
+        low = name.lower()
+        if "_lite_" in low:
+            family = "lite"
+        elif "cat3k" in low:
+            family = "cat3k"
+        elif "c2960x" in low or "c1000" in low:
+            family = "classic"
+        else:
+            family = "full"
+        entry = seen.setdefault(version, {"version": version, "images": {},
+                                          "present": True})
+        entry["images"][family] = name
+    for _prefix, image, target in orch.MODEL_FIRMWARE_MAP:
+        entry = seen.setdefault(target, {"version": target, "images": {},
+                                         "present": False})
+        entry.setdefault("catalogue_image", image)
+        entry["present"] = bool(entry.get("present")) or \
+            (base_path() / "firmware" / image).exists()
+    releases = sorted(seen.values(),
+                      key=lambda item: [int(part) if part.isdigit() else 0
+                                        for part in re.findall(r"\d+", item["version"])],
+                      reverse=True)
+    return {"releases": releases,
+            "folder": str(base_path() / "firmware")}
+
+
+def add_inventory_device(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Append one switch to a location file (used by the map)."""
+    location = safe_location_name(str(payload.get("location") or ""))
+    hostname = str(payload.get("hostname") or "").strip()
+    ip = str(payload.get("ip") or "").strip()
+    if not hostname or not ip:
+        raise ApiError(400, "hostname and ip are required")
+    if any(ch in hostname for ch in "=\r\n\t") or any(ch in ip for ch in "=\r\n\t"):
+        raise ApiError(400, "hostname or ip contains an illegal character")
+    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+        raise ApiError(400, "ip must be an IPv4 address")
+    path = base_path() / "locations" / ("%s.txt" % location)
+    existing = set()
+    if path.exists():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parsed = orch.parse_inventory_line(line)
+            if parsed:
+                existing.add((parsed[0].strip().lower(), parsed[1].strip()))
+    if (hostname.lower(), ip) in existing:
+        raise ApiError(409, "this switch is already in %s" % location)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write("%s=%s\n" % (hostname, ip))
+    add_event("INFO", "inventory: added %s (%s) to %s" % (hostname, ip, location))
+    return {"ok": True, "location": location, "hostname": hostname, "ip": ip}
+
+
 def diagnostics_rows() -> Dict[str, Any]:
     """Every failed or skipped device with a cause and a next step."""
     with orch.RUN_RECORDS_LOCK:
@@ -700,6 +768,17 @@ def start_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     method = str(payload.get("method") or SETTINGS["method"] or "scp").lower()
     if method not in ("scp", "tftp", "ftp", "auto"):
         raise ApiError(400, "method must be scp, tftp, ftp or auto")
+
+    orch.RUN_RELEASE = str(payload.get("release") or "").strip()
+    override: Dict[str, int] = {}
+    plan = payload.get("plan") or []
+    if isinstance(plan, list):
+        for index, wave in enumerate(plan):
+            if not isinstance(wave, list):
+                continue
+            for host in wave:
+                override[str(host)] = index
+    orch.PLAN_OVERRIDE = override
 
     apply_base()
     orch.load_model_catalogue()
@@ -1380,10 +1459,14 @@ def save_rollout(locations: Dict[str, Dict[str, int]]) -> None:
 
 def _resolve_target(name: str, ip: str, name_index: Dict[str, str],
                     short_index: Dict[str, str], ip_index: Dict[str, str],
-                    ambiguous: set = frozenset()):
+                    ambiguous: set = frozenset(), mac_index: Optional[Dict[str, str]] = None,
+                    chassis: str = ""):
     """Map a neighbour's advertised name to an inventory switch when possible."""
     if ip and ip in ip_index:
         return ip_index[ip], True
+    cleaned = re.sub(r"[^0-9a-f]", "", (chassis or name or "").lower())
+    if mac_index and len(cleaned) == 12 and cleaned in mac_index:
+        return mac_index[cleaned], True
     key = (name or "").upper()
     short = key.split(".")[0]
     if key in ambiguous or short in ambiguous:
@@ -1556,6 +1639,13 @@ def collect_map(payload: Dict[str, Any]) -> Dict[str, Any]:
             model = orch.parse_model(version_out) or dev.model_hint or ""
             entry["model"] = model
             entry["version"] = orch.parse_running_version(version_out)
+            mac_out = orch._sh(conn, "show version | include Base", 60, dev.hostname)
+            mac = re.search(r"([0-9a-f]{2}(?::[0-9a-f]{2}){5})", mac_out or "", re.I)
+            entry["mac"] = re.sub(r"[^0-9a-f]", "", mac.group(1).lower()) if mac else ""
+            stack_out = orch._sh(conn, "show switch", 60, dev.hostname)
+            members = [line for line in (stack_out or "").splitlines()
+                       if re.match(r"^\*?\s*\d+\s+", line)]
+            entry["members"] = max(1, len(members))
 
             class _Probe:
                 hostname = dev.hostname
@@ -1593,6 +1683,7 @@ def collect_map(payload: Dict[str, Any]) -> Dict[str, Any]:
             node["label"] = "%s · %s" % (node["hostname"], tail)
             node["id"] = "%s_%s" % (node["hostname"], node["ip"] or tail)
 
+    mac_index = {node["mac"]: node["id"] for node in nodes if node.get("mac")}
     id_index = {node["id"].upper(): node["id"] for node in nodes}
     name_index = {node["hostname"].upper(): node["id"] for node in nodes}
     short_index: Dict[str, str] = {}
@@ -1607,7 +1698,8 @@ def collect_map(payload: Dict[str, Any]) -> Dict[str, Any]:
     for node in nodes:
         for neighbour in node["neighbors"]:
             target, managed = _resolve_target(neighbour.get("remote", ""), neighbour.get("ip", ""),
-                                              name_index, short_index, ip_index, ambiguous)
+                                              name_index, short_index, ip_index, ambiguous,
+                                              mac_index, neighbour.get("chassis", ""))
             edge_key = (node["id"].upper(), target.upper(),
                         orch.norm_port(neighbour.get("local_port", "")),
                         orch.norm_port(neighbour.get("remote_port", "")))
@@ -1657,11 +1749,38 @@ def collect_map(payload: Dict[str, Any]) -> Dict[str, Any]:
                              node["hostname"], re.I)):
             node["endpoint"] = True
     plan = annotate_topology(nodes, link_list)
-    add_event("INFO", "map collected: %d node(s), %d managed link(s), %d unmanaged"
-              % (len(nodes), len(link_list),
+
+    unknown_nodes: Dict[str, Dict[str, Any]] = {}
+    unknown_links: List[Dict[str, Any]] = []
+    for edge in edge_list:
+        if edge["target_managed"]:
+            continue
+        ip = (edge.get("ip") or "").strip()
+        port = (edge.get("remote_port") or "").strip()
+        if not ip or not re.match(r"^[A-Za-z][A-Za-z-]*\d", port):
+            continue
+        uid = "unknown:%s" % ip
+        parent = next((node for node in nodes if node["id"] == edge["source"]), None)
+        if uid not in unknown_nodes:
+            unknown_nodes[uid] = {
+                "id": uid, "hostname": edge.get("target") or ip,
+                "label": edge.get("target") or ip, "ip": ip, "model": "",
+                "version": "", "tier": 0, "hop": (parent or {}).get("hop", 0) + 1,
+                "managed": False, "unknown": True, "poe": None, "macs": None,
+                "neighbors": [], "error": "", "members": 1, "mac": "",
+            }
+        unknown_links.append({"a": edge["source"], "b": uid,
+                              "a_port": edge.get("local_port", ""),
+                              "b_port": edge.get("remote_port", ""),
+                              "via": edge.get("via", "lldp"), "unknown": True})
+    nodes.extend(unknown_nodes.values())
+    link_list.extend(unknown_links)
+
+    add_event("INFO", "map collected: %d node(s), %d managed link(s), %d unknown, %d unmanaged"
+              % (len(nodes), len(link_list), len(unknown_nodes),
                  sum(1 for edge in edge_list if not edge["target_managed"])))
     return {"nodes": nodes, "edges": edge_list, "links": link_list, "plan": plan,
-            "sources": sources,
+            "sources": sources, "unknown": len(unknown_nodes),
             "collected": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 
@@ -2668,6 +2787,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/summary":
             self._send_json(200, {**run_summary(), "tftp": orch.tftp_server_status()})
             return
+        if path == "/api/releases":
+            self._send_json(200, available_releases())
+            return
         if path == "/api/state":
             summary = run_summary()
             self._send_json(200, {"rows": state_rows(), "records": record_rows(),
@@ -2851,6 +2973,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/audit":
             self._send_json(200, site_audit(self._body()))
+            return
+        if path == "/api/inventory/add":
+            self._send_json(200, add_inventory_device(self._body()))
             return
         if path == "/api/device/cancel":
             self._send_json(200, cancel_device(self._body()))

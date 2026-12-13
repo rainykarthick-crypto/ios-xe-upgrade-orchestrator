@@ -221,6 +221,13 @@
             <label class="check"><input type="checkbox" id="opt-dry"> Dry run (read-only)</label>
             <label class="check"><input type="checkbox" id="opt-hash" checked> Verify image MD5</label>
           </div>
+          <div class="field">
+            <span>Target release</span>
+            <select id="run-release">
+              <option value="">Catalogue default (per model)</option>
+            </select>
+            <small class="hint" id="run-release-hint">Files found in the firmware folder.</small>
+          </div>
         </div>
 
         <div class="field" style="margin-top:14px">
@@ -620,6 +627,9 @@ verify /md5 flash:&lt;image&gt;</pre>
         <div class="card-head">
           <h2>Upgrade plan — leaves first</h2>
           <span class="muted" id="map-plan-summary"></span>
+          <button class="btn btn-primary btn-xs" id="map-plan-run" style="margin-left:auto">
+            Run this plan
+          </button>
         </div>
         <div class="hint">
           Each wave starts only after the wave below it has completed. A switch reloads

@@ -653,6 +653,7 @@ async function startRun() {
     const d = await api("/api/run", { body: {
       locations, hosts, devices: picked,
       method: currentMethod(),
+      release: $("#run-release") ? $("#run-release").value : "",
       dry_run: $("#opt-dry").checked,
       verify_hash: $("#opt-hash").checked,
       ticket: $("#run-ticket").value.trim(),
@@ -809,6 +810,7 @@ function uploadFirmware() {
       $("#fw-file").value = "";
       toast("Image " + d.name + " uploaded", "ok");
       loadModels();
+      loadReleases();
     } else {
       $("#fw-status").textContent = "";
       toast("Upload failed: " + (d.error || xhr.status), "bad");
@@ -1894,7 +1896,7 @@ function renderMap() {
     const bend = Math.max(26, Math.min(64, (y2 - y1) / 2));
     const path = svgEl("path", {
       d: `M${x1},${y1} C${x1},${y1 + bend} ${x2},${y2 - bend} ${x2},${y2}`,
-      class: "map-link via-" + (link.via || "lldp"),
+      class: "map-link via-" + (link.via || "lldp") + (link.unknown ? " unknown" : ""),
       "data-a": link.a, "data-b": link.b,
     });
     path.appendChild(svgEl("title", {},
@@ -1922,9 +1924,10 @@ function renderMap() {
     const point = layout.pos[id];
     const node = byId[id];
     if (!node) return;
-    const role = mapRole(node);
-    const accent = MAP_ROLE_COLOR[role];
-    const group = svgEl("g", { class: "map-node", "data-id": id, "data-ip": node.ip || "" });
+    const role = node.unknown ? "unknown" : mapRole(node);
+    const accent = node.unknown ? "#f0b429" : MAP_ROLE_COLOR[role];
+    const group = svgEl("g", { class: "map-node" + (node.unknown ? " unknown" : ""),
+                               "data-id": id, "data-ip": node.ip || "" });
     group.appendChild(svgEl("title", {},
       `${node.label || id}${node.ip ? " · " + node.ip : ""}\n${node.model || ""} ${node.version || ""}`.trim()));
     group.appendChild(svgEl("rect", {
@@ -1943,11 +1946,17 @@ function renderMap() {
     }, cut(nodeSub(node) || "—", 30)));
     group.appendChild(svgEl("text", {
       x: point.x + 14, y: point.y + 55, class: "node-sub node-ver",
-    }, cut(node.version || "version unknown", 18)));
+    }, cut(node.unknown ? "not in inventory" : (node.version || "version unknown"), 20)));
     group.appendChild(svgEl("text", {
       x: point.x + layout.nodeW - 12, y: point.y + 22, "text-anchor": "end",
       class: "node-role", fill: accent,
-    }, MAP_ROLE_NAME[role]));
+    }, node.unknown ? "UNKNOWN" : MAP_ROLE_NAME[role]));
+    if (node.members > 1) {
+      group.appendChild(svgEl("text", {
+        x: point.x + layout.nodeW - 12, y: point.y + 39, "text-anchor": "end",
+        class: "node-badge",
+      }, `stack ×${node.members}`));
+    }
     if (node.hop == null) {
       group.appendChild(svgEl("text", {
         x: point.x + layout.nodeW - 12, y: point.y + 55, "text-anchor": "end",
@@ -2009,11 +2018,39 @@ function showMapDetail(id) {
   $("#map-detail-body").innerHTML =
     rows.map(([key, value]) =>
       `<div class="run-line"><span class="muted">${esc(key)}</span><span>${esc(value)}</span></div>`).join("") +
+    (node.unknown
+      ? '<div class="hint" style="margin-top:10px">This link ends on a switch that is not in the inventory.</div>' +
+        '<div class="btn-row" style="margin-top:8px">' +
+        '<button class="btn btn-primary btn-xs" id="map-add-unknown">Add to inventory</button></div>'
+      : "") +
     (links
       ? `<div class="table-wrap" style="margin-top:12px"><table class="table">` +
         `<thead><tr><th>Local port</th><th>Neighbour</th><th>Remote port</th><th>Source</th></tr></thead>` +
         `<tbody>${links}</tbody></table></div>`
       : "");
+  const addBtn = document.getElementById("map-add-unknown");
+  if (addBtn) addBtn.addEventListener("click", () => addUnknownNode(node));
+}
+
+async function addUnknownNode(node) {
+  const select = $("#map-location");
+  const locationName = select ? select.value : "";
+  if (!locationName || locationName.startsWith("_")) {
+    toast("Pick a real location first", "warn");
+    return;
+  }
+  const hostname = window.prompt("Hostname for this switch:", node.hostname || node.ip || "");
+  if (!hostname) return;
+  const ip = window.prompt("Management IP:", node.ip || "");
+  if (!ip) return;
+  try {
+    await api("/api/inventory/add", { body: { location: locationName,
+                                              hostname, ip } });
+    toast(`${hostname} added to ${locationName} — collecting again`, "ok");
+    collectMap();
+  } catch (err) {
+    toast("Add: " + err.message, "bad");
+  }
 }
 
 async function collectMap() {
@@ -2136,6 +2173,52 @@ function useWave(index) {
     devices: wave.devices.map(dev => ({ hostname: dev.hostname, ip: dev.ip })),
   };
   location.hash = "#/upgrade";
+}
+
+async function runPlan() {
+  const plan = MAP.data && MAP.data.plan;
+  const select = $("#map-location");
+  if (!plan || !plan.waves || !plan.waves.length) {
+    toast("Collect a topology first", "warn");
+    return;
+  }
+  const locationName = select ? select.value : "";
+  if (!locationName) { toast("Pick a location first", "warn"); return; }
+  const waves = plan.waves
+    .map(wave => wave.devices.map(dev => dev.hostname))
+    .filter(wave => wave.length);
+  const approval = await askApproval();
+  if (approval === null) { toast("Run cancelled: approval required", "warn"); return; }
+  try {
+    const body = { locations: [locationName], plan: waves };
+    if (approval) body.approval = approval;
+    const release = $("#run-release");
+    if (release && release.value) body.release = release.value;
+    const d = await api("/api/run", { body });
+    toast(`Planned run started: ${d.devices} device(s) in ${waves.length} wave(s)`, "ok");
+    location.hash = "#/upgrade";
+  } catch (err) {
+    toast("Run: " + err.message, "bad");
+  }
+}
+
+async function loadReleases() {
+  const select = $("#run-release");
+  if (!select) return;
+  try {
+    const d = await api("/api/releases");
+    const current = select.value;
+    select.innerHTML = '<option value="">Catalogue default (per model)</option>' +
+      (d.releases || []).map(rel => {
+        const missing = rel.present === false ? " — image missing" : "";
+        return `<option value="${esc(rel.version)}">${esc(rel.version)}${missing}</option>`;
+      }).join("");
+    if (current) select.value = current;
+    const hint = $("#run-release-hint");
+    if (hint) {
+      hint.textContent = `${(d.releases || []).length} release(s) in the firmware folder, mapped by model family.`;
+    }
+  } catch (err) { /* the selector stays at the default */ }
 }
 
 function exportMapSvg() {
@@ -2480,6 +2563,7 @@ function wire() {
   $("#map-collect").addEventListener("click", collectMap);
   $("#map-search").addEventListener("input", applyMapSearch);
   $("#map-export").addEventListener("click", exportMapSvg);
+  $("#map-plan-run").addEventListener("click", runPlan);
   $("#map-reset").addEventListener("click", resetMapView);
   $("#map-zoom-in").addEventListener("click", () => mapZoom(0.8));
   $("#map-zoom-out").addEventListener("click", () => mapZoom(1.25));
@@ -2571,4 +2655,5 @@ document.addEventListener("DOMContentLoaded", () => {
   poll();
   setInterval(poll, 2000);
   refreshOverviewFirmware();
+  loadReleases();
 });

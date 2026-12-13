@@ -55,16 +55,26 @@ created next to the executable on first run.
 - Configurable transfer slots, install workers and large-model slots
 
 **Fleet work**
-- Locations from simple `hostname=ip` files
+- Locations from simple `hostname=ip` files; repeated lines are collapsed, so
+  a duplicated paste cannot queue the same switch twice
 - Excel inventory import (any sheet with hostname / IP / location columns)
 - Read-only scan of model and version
 - Pre-flight image/platform compatibility check
 - Compliance view: on-target percentage and end-of-sale flags
 - Topology map built from **both** LLDP and CDP, drawing managed switches only;
-  link ports appear on hover and when zoomed in, and access points/PCs are
-  counted as endpoints instead of being drawn as switches
+  neighbours are matched by management IP, name and chassis MAC, so a switch
+  whose LLDP name is generic still links to its inventory entry
+- A neighbour that looks like a switch but is not in the inventory is drawn
+  amber and dashed; clicking it offers "Add to inventory", which writes it to
+  the location file and re-collects
+- Stack size is read from `show switch` and shown on the node (stack ×N); one
+  inventory entry per stack is enough — members need no separate line
 - Connection-safe upgrade plan: access leaves first, distribution next, core
   last, with a warning for every switch that is the only path to others
+- **Run this plan** on the map runs the upgrade in exactly those waves; a
+  device outside the plan runs last
+- Target release selector on Upgrade: the versions found in the firmware
+  folder, mapped to each model family (lite/full/cat3k/classic) automatically
 - Live run view: one card per selected switch with its phase, IP and elapsed
   time, plus a per-switch console. Every switch is listed as queued when the
   run starts, and switches with the same name are kept apart by IP

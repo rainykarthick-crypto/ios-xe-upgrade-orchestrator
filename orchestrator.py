@@ -168,7 +168,7 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.11.1"
+VERSION = "1.12.0"
 SCRIPT_NAME = "orchestrator.py"
 TARGET_VERSION = "17.18.05"
 
@@ -812,6 +812,8 @@ ONE_SHOT_DEADLINE_SEC = 3600
 
 DEV_CANCEL: set = set()
 DEV_CANCEL_LOCK = threading.Lock()
+RUN_RELEASE = ""
+PLAN_OVERRIDE: Dict[str, int] = {}
 
 
 def request_cancel(host: str) -> None:
@@ -2302,6 +2304,7 @@ _LLDP_LOCAL_RE = re.compile(r"^\s*Local Intf:\s*(\S+)", re.I)
 _LLDP_PORT_ID_RE = re.compile(r"^\s*Port id:\s*(\S+)", re.I)
 _LLDP_SYSTEM_RE = re.compile(r"^\s*System Name:\s*(.+?)\s*$", re.I)
 _LLDP_MGMT_RE = re.compile(r"^\s*Management Address(?:es)?:\s*(\S+)", re.I)
+_LLDP_CHASSIS_RE = re.compile(r"^\s*Chassis id:\s*(.+?)\s*$", re.I)
 _CDP_DEVICE_RE = re.compile(r"^\s*Device ID:\s*(\S+)", re.I)
 _CDP_INTERFACE_RE = re.compile(
     r"^\s*Interface:\s*([^,]+),\s*Port ID \(outgoing port\):\s*(\S+)", re.I)
@@ -2328,6 +2331,10 @@ def parse_lldp_detail(output: str) -> List[Dict[str, str]]:
         match = _LLDP_PORT_ID_RE.match(line)
         if match and "remote_port" not in current:
             current["remote_port"] = match.group(1)
+            continue
+        match = _LLDP_CHASSIS_RE.match(line)
+        if match and "chassis" not in current:
+            current["chassis"] = match.group(1).strip()
             continue
         match = _LLDP_MGMT_RE.match(line)
         if match and "ip" not in current:
@@ -2407,7 +2414,7 @@ def merge_neighbours(*groups: Tuple[str, List[Dict[str, str]]]) -> List[Dict[str
                 order.append(key)
                 continue
             target["via"] = via if target.get("via") == via else "both"
-            for field in ("local_port", "remote_port", "ip"):
+            for field in ("local_port", "remote_port", "ip", "chassis"):
                 if not target.get(field) and entry.get(field):
                     target[field] = entry[field]
     return [merged[key] for key in order]
@@ -4823,6 +4830,20 @@ def transfer_worker(dev: Device, user: str, pw: str, location_name: str,
         dev.start_version = pre.get("version") or dev.start_version
         dev.fw_file = pre.get("fw_file") or ""
         dev.target = pre.get("target") or TARGET_VERSION
+        if RUN_RELEASE:
+            chosen = firmware_for_release(dev.model, RUN_RELEASE)
+            if chosen:
+                dev.fw_file = chosen
+                dev.target = RUN_RELEASE
+                pre["fw_file"] = chosen
+                pre["target"] = RUN_RELEASE
+            else:
+                pre["ok"] = False
+                pre["error"] = ("release %s has no image for %s in the firmware "
+                                "folder" % (RUN_RELEASE, dev.model or dev.model_hint or "?"))
+
+        if pre.get("ok") and RUN_RELEASE:
+            dev.target = RUN_RELEASE
         result["model"] = dev.model
         result["members"] = pre.get("members", 1)
         result["target"] = dev.target
@@ -5571,7 +5592,27 @@ def run_location(location: str, devices: List[Device], ctx: RunCtx,
 
     try:
         aborted = False
-        if STAGED_ROLLOUT:
+        if PLAN_OVERRIDE:
+            grouped: Dict[int, List[Any]] = {}
+            for dev in targets:
+                index = PLAN_OVERRIDE.get(dev.hostname)
+                grouped.setdefault(index if index is not None else 10 ** 6,
+                                   []).append(dev)
+            batches = [((index, 0), grouped[index]) for index in sorted(grouped)]
+            log_master("INFO", "location %s: following the map plan (%d wave(s))"
+                       % (location, len(batches)))
+            for (index, _zero), batch in batches:
+                if SHUTDOWN_REQ.is_set():
+                    break
+                label = "planned wave" if index < 10 ** 6 else "outside the plan"
+                log_master("INFO", "location %s: %s %s (%d device(s))"
+                           % (location, label, "" if index >= 10 ** 6 else index + 1,
+                              len(batch)))
+                _install_pairs(_run_transfer_phase(batch, ctx, TRANSFER_SLOTS, results))
+                if _abort_gate(results, location):
+                    aborted = True
+                    break
+        elif STAGED_ROLLOUT:
             def _wave_key(dev: Any) -> Tuple[int, int]:
                 hop = getattr(dev, "hop", None)
                 return (device_tier(dev), -(hop if hop is not None else -1))
@@ -5756,6 +5797,68 @@ def parse_inventory_line(line: str) -> Optional[Tuple[str, str]]:
     return (first, second)
 
 
+def version_from_image(name: str) -> str:
+    """Read the IOS release from an image filename."""
+    low = (name or "").lower()
+    match = re.search(r"(\d{2})\.(\d{1,2})\.(\d{1,2})", low)
+    if match:
+        return "%s.%s.%02d" % (match.group(1), match.group(2), int(match.group(3)))
+    match = re.search(r"(\d{2})(\d{1,2})-(\d)\.([a-z])(\d+)", low)
+    if match:
+        return "%s.%s(%s)%s%s" % (match.group(1), match.group(2), match.group(3),
+                                  match.group(4).upper(), match.group(5))
+    return ""
+
+
+def release_marker(release: str) -> List[str]:
+    """Filename fragments that identify a release ("15.2(7)E14" -> 152-7.E14)."""
+    text = (release or "").strip()
+    markers = []
+    match = re.match(r"^(\d+)\.(\d+)\((\d+)\)([A-Za-z]+)(\d+)$", text)
+    if match:
+        markers.append("%s%s-%s.%s%s" % (match.group(1), match.group(2),
+                                         match.group(3), match.group(4), match.group(5)))
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)$", text)
+    if match:
+        markers.append("%s.%s.%s" % (match.group(1), match.group(2), match.group(3)))
+        markers.append("%s.%s.%d" % (match.group(1), match.group(2), int(match.group(3))))
+    return markers
+
+
+def firmware_for_release(model: str, release: str) -> str:
+    """The local image for this model family at the requested release."""
+    model = (model or "").upper()
+    markers = [marker.lower() for marker in release_marker(release)]
+    if not markers:
+        return ""
+    try:
+        names = sorted(os.listdir(FIRMWARE_DIR))
+    except Exception:
+        return ""
+    for name in names:
+        low = name.lower()
+        if not low.endswith(".bin"):
+            continue
+        if not any(marker in low for marker in markers):
+            continue
+        if model.startswith("WS-C2960X"):
+            if "c2960x" in low:
+                return name
+        elif model.startswith("C1000"):
+            if "c1000" in low:
+                return name
+        elif model.startswith(("C9200",)):
+            if "cat9k_lite" in low:
+                return name
+        elif model.startswith(("C9300", "C9500", "C9400", "C9600")):
+            if "cat9k" in low and "lite" not in low:
+                return name
+        elif model.startswith(("WS-C3650", "WS-C3850")):
+            if "cat3k_caa" in low:
+                return name
+    return ""
+
+
 def load_location_devices(location: str) -> List[Device]:
     devices: List[Device] = []
     if (not location or "/" in location or "\\" in location
@@ -5767,15 +5870,25 @@ def load_location_devices(location: str) -> List[Device]:
         log_master("WARN", "inventory file missing: %s" % path)
         _safe_print("  ! inventory file missing: %s" % path)
         return devices
+    seen = set()
+    duplicates = 0
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 parsed = parse_inventory_line(line)
-                if parsed:
-                    devices.append(Device(hostname=parsed[0], ip=parsed[1], location=location,
-                                          target=TARGET_VERSION))
+                if not parsed:
+                    continue
+                key = (parsed[0].strip().lower(), parsed[1].strip())
+                if key in seen:
+                    duplicates += 1
+                    continue
+                seen.add(key)
+                devices.append(Device(hostname=parsed[0], ip=parsed[1], location=location,
+                                      target=TARGET_VERSION))
     except Exception as exc:
         log_master("ERROR", "cannot read %s: %s" % (path, exc))
+    if duplicates:
+        log_master("WARN", "location %s: %d duplicate line(s) ignored" % (location, duplicates))
     return devices
 
 
@@ -7012,6 +7125,13 @@ def run_validation(verbose: bool = True) -> int:
             DEV_CANCEL.clear()
         return hit and not cancel_requested("HOST-A")
 
+    def t_version_from_image() -> bool:
+        return (version_from_image("cat9k_lite_iosxe.17.18.05.SPA.bin") == "17.18.05"
+                and version_from_image("cat3k_caa-universalk9.16.12.14.SPA.bin") == "16.12.14"
+                and version_from_image("c2960x-universalk9-mz.152-7.E14.bin") == "15.2(7)E14"
+                and release_marker("15.2(7)E14") == ["152-7.E14"])
+
+    add("release parsing from image names", t_version_from_image)
     add("one-shot install commands", t_one_shot_commands)
     add("per-device cancel flag", t_cancel_flag)
     add("invalid package recovery", t_invalid_package_recovery)
