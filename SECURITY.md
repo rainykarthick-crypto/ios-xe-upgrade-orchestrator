@@ -41,6 +41,28 @@ To report a false positive:
 
 <https://www.microsoft.com/en-us/wdsi/filesubmission>
 
+### SmartScreen on a downloaded release
+
+SmartScreen reads the Mark-of-the-Web that a browser attaches to the file. For
+a file you have verified, remove the mark before running it:
+
+```powershell
+Unblock-File .\IOSXE-Upgrade-Orchestrator.exe
+Get-FileHash .\IOSXE-Upgrade-Orchestrator.exe -Algorithm SHA256   # must match SHA256SUMS.txt
+```
+
+The release also ships a ZIP. Files extracted from a ZIP are normally not
+marked, so the "Windows protected your PC" dialog does not appear. Use the ZIP
+for distribution to colleagues.
+
+Signing is the permanent fix. With an organisation code-signing certificate in
+the store, point the build at it and the exe is signed and timestamped:
+
+```powershell
+$env:SIGN_CERT = "<thumbprint>"
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
 ## Network behaviour
 
 | Direction | Port | Purpose |

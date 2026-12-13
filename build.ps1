@@ -24,6 +24,13 @@ python -m PyInstaller --noconfirm --clean --onefile --console --name IOSXE-Upgra
     --collect-all openpyxl `
     app.py
 
+if ($env:SIGN_CERT -and (Test-Path "dist\IOSXE-Upgrade-Orchestrator.exe")) {
+    Write-Host "Signing with certificate $env:SIGN_CERT..."
+    signtool sign /sha1 $env:SIGN_CERT /fd SHA256 `
+        /tr http://timestamp.digicert.com /td SHA256 `
+        "dist\IOSXE-Upgrade-Orchestrator.exe"
+}
+
 if (Test-Path "dist\IOSXE-Upgrade-Orchestrator.exe") {
     Write-Host ("Built dist\IOSXE-Upgrade-Orchestrator.exe  ({0:N1} MB)" -f ((Get-Item "dist\IOSXE-Upgrade-Orchestrator.exe").Length / 1MB))
 } else {
