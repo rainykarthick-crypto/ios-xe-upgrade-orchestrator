@@ -127,8 +127,8 @@ switches into the Upgrade page.
 | Catalyst C1000 | `c1000-universalk9-mz.152-7.E13.bin` | 15.2(7)E13 | classic bundle |
 | Catalyst 2960X | `c2960x-universalk9-mz.152-7.E14.bin` | 15.2(7)E14 | classic bundle |
 | Catalyst 3650 / 3850 | `cat3k_caa-universalk9.16.12.14.SPA.bin` | 16.12.14 | install mode |
-| Catalyst 9200 / 9200L / 9200CX | `cat9k_lite_iosxe.17.18.04.SPA.bin` | 17.18.04 | install mode |
-| Catalyst 9300 / 9500 | `cat9k_iosxe.17.18.04.SPA.bin` | 17.18.04 | install mode |
+| Catalyst 9200 / 9200L / 9200CX | `cat9k_lite_iosxe.17.18.05.SPA.bin` | 17.18.05 | install mode |
+| Catalyst 9300 / 9500 | `cat9k_iosxe.17.18.05.SPA.bin` | 17.18.05 | install mode |
 
 Targets follow Cisco's recommended-releases pages (checked December 2026).
 Any model can be overridden on the Models page.

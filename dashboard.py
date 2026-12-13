@@ -2146,7 +2146,7 @@ def save_model(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not image or "/" in image or "\\" in image or not image.lower().endswith(".bin"):
         raise ApiError(400, "image must be a .bin filename, not a path")
     if not _VERSION_RE.match(version):
-        raise ApiError(400, "version must look like 15.2(7)E14 or 17.18.04")
+        raise ApiError(400, "version must look like 15.2(7)E14 or 17.18.05")
     if family not in ("classic", "lite", "full"):
         family = "classic" if orch.is_classic_version(version) else "full"
 

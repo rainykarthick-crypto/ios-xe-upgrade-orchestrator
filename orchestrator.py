@@ -6,7 +6,7 @@
 ================================================================================
 Upgrades a fleet of Cisco switches by transferring the image over SCP, then:
 
-  * IOS-XE (Catalyst 9200/9200L/9200CX/9300/9500) to IOS-XE 17.18.04 in install
+  * IOS-XE (Catalyst 9200/9200L/9200CX/9300/9500) to IOS-XE 17.18.05 in install
     mode: ``install add`` / ``install activate`` / ``install commit``, reload,
     verify.
   * Classic IOS bundle platforms (WS-C2960X) to 15.2(7)E14: copy the .bin,
@@ -168,9 +168,9 @@ PARAMIKO_REPORT: Dict[str, Any] = tune_paramiko_algorithms()
 # ===========================================================================
 #  IDENTITY
 # ===========================================================================
-VERSION = "1.11.0"
+VERSION = "1.11.1"
 SCRIPT_NAME = "orchestrator.py"
-TARGET_VERSION = "17.18.04"
+TARGET_VERSION = "17.18.05"
 
 # Classic IOS bundle platforms.  These have no install engine: the image is a
 # single .bin selected through the BOOT variable.
@@ -208,11 +208,11 @@ MODEL_FIRMWARE_MAP: Tuple[Tuple[str, str, str], ...] = (
     ("WS-C2960X", "c2960x-universalk9-mz.152-7.E14.bin", CLASSIC_TARGET_VERSION),
     ("WS-C3650", "cat3k_caa-universalk9.16.12.14.SPA.bin", "16.12.14"),
     ("WS-C3850", "cat3k_caa-universalk9.16.12.14.SPA.bin", "16.12.14"),
-    ("C9200CX", "cat9k_lite_iosxe.17.18.04.SPA.bin", "17.18.04"),
-    ("C9200L", "cat9k_lite_iosxe.17.18.04.SPA.bin", "17.18.04"),
-    ("C9200", "cat9k_lite_iosxe.17.18.04.SPA.bin", "17.18.04"),
-    ("C9300", "cat9k_iosxe.17.18.04.SPA.bin", "17.18.04"),
-    ("C9500", "cat9k_iosxe.17.18.04.SPA.bin", "17.18.04"),
+    ("C9200CX", "cat9k_lite_iosxe.17.18.05.SPA.bin", "17.18.05"),
+    ("C9200L", "cat9k_lite_iosxe.17.18.05.SPA.bin", "17.18.05"),
+    ("C9200", "cat9k_lite_iosxe.17.18.05.SPA.bin", "17.18.05"),
+    ("C9300", "cat9k_iosxe.17.18.05.SPA.bin", "17.18.05"),
+    ("C9500", "cat9k_iosxe.17.18.05.SPA.bin", "17.18.05"),
 )
 
 MODEL_FAMILY_MAP: Dict[str, Tuple[str, Optional[str]]] = {
@@ -6678,15 +6678,15 @@ def run_validation(verbose: bool = True) -> int:
     add("classic no install engine", t_classic_no_install_engine)
     def t_image_compat_classic_vs_spa() -> bool:
         return bool(image_compatibility_problems(
-            "WS-C2960X-24TS-L", "cat9k_iosxe.17.18.04.SPA.bin", "15.2(7)E14"))
+            "WS-C2960X-24TS-L", "cat9k_iosxe.17.18.05.SPA.bin", "15.2(7)E14"))
 
     def t_image_compat_lite_required() -> bool:
         return bool(image_compatibility_problems(
-            "C9200L-24T-4G", "cat9k_iosxe.17.18.04.SPA.bin", "17.18.04"))
+            "C9200L-24T-4G", "cat9k_iosxe.17.18.05.SPA.bin", "17.18.05"))
 
     def t_image_compat_clean() -> bool:
         return image_compatibility_problems(
-            "C9300-48P", "cat9k_iosxe.17.18.04.SPA.bin", "17.18.04") == []
+            "C9300-48P", "cat9k_iosxe.17.18.05.SPA.bin", "17.18.05") == []
 
     def t_stacked_archive_path() -> bool:
         src = inspect.getsource(_classic_archive_upgrade)
@@ -7001,7 +7001,7 @@ def run_validation(verbose: bool = True) -> int:
         cmds = build_one_shot_cmds("x.bin")
         return (cmds[0] == "install add file flash:x.bin activate commit prompt-level none"
                 and cmds[1] == "install add file flash:x.bin activate commit"
-                and one_shot_supported({"version_str": "17.18.04"})
+                and one_shot_supported({"version_str": "17.18.05"})
                 and not one_shot_supported({"version_str": "16.12.14"})
                 and not one_shot_supported({"version_str": "17.3.5"}))
 
