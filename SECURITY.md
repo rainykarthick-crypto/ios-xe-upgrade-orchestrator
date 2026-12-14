@@ -26,10 +26,15 @@ Get-AuthenticodeSignature .\IOSXE-Upgrade-Orchestrator.exe | Format-List
 ```
 
 `SHA256SUMS.txt` next to the executable carries the expected hash. The binary
-is **not code-signed**, which is the usual reason SmartScreen shows "Windows
-protected your PC" and some engines report a heuristic. A signature requires a
-code-signing certificate from your organisation; nothing in the binary changes
-when one is applied.
+is **Authenticode-signed** with the internal code-signing certificate
+`CN=Karthick Raja Internal Code Signing` (issued by `CN=Karthick Raja Internal
+Code Signing Root CA`, SHA-256, timestamped). On machines that trust that
+internal CA, Windows shows the publisher and SmartScreen does not warn.
+Machines that do not trust the CA yet report "Unknown publisher": import
+`InternalCodeSigning\InternalCodeSigningRootCA.cer` into Trusted Root
+Certification Authorities and `InternalCodeSigningLeaf.cer` into Trusted
+Publishers (see `InternalCodeSigning/README.md`). `Get-AuthenticodeSignature`
+reports `Valid` where the CA is trusted.
 
 To scan with Microsoft Defender:
 
@@ -55,11 +60,13 @@ The release also ships a ZIP. Files extracted from a ZIP are normally not
 marked, so the "Windows protected your PC" dialog does not appear. Use the ZIP
 for distribution to colleagues.
 
-Signing is the permanent fix. With an organisation code-signing certificate in
-the store, point the build at it and the exe is signed and timestamped:
+Signing is the permanent fix and `build.ps1` does it automatically through
+`sign-exe.ps1`: it uses the internal code-signing certificate installed in
+`Cert:\CurrentUser\My` (thumbprint `075900A087E0AA0F91E187316F4F7E237B7AACEA`),
+or a certificate named by `$env:SIGN_CERT` / `$env:SIGN_PFX` +
+`$env:SIGN_PFX_PASSWORD`, and rewrites `SHA256SUMS.txt` after signing:
 
 ```powershell
-$env:SIGN_CERT = "<thumbprint>"
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 

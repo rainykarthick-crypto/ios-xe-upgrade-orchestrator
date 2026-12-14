@@ -171,6 +171,11 @@ This produces `dist\IOSXE-Upgrade-Orchestrator.exe` with PyInstaller. `pscp.exe`
 (see `tools/`); place a copy there before building if you want the SCP
 fallback bundled. SFTP is used first and needs nothing extra.
 
+Signing: `build.ps1` signs `dist\IOSXE-Upgrade-Orchestrator.exe` through `sign-exe.ps1` when a
+code-signing certificate is available in `Cert:\CurrentUser\My` (or named by `$env:SIGN_CERT` /
+`$env:SIGN_PFX` + `$env:SIGN_PFX_PASSWORD`), then rewrites `SHA256SUMS.txt`. Without a certificate
+the build warns; see `SECURITY.md`.
+
 ## Run
 
 ```
